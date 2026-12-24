@@ -58,6 +58,59 @@ export default function Home() {
     });
   };
 
+  const handleQuickAction = async (prompt: string) => {
+    if (prompt === "Open Chrome") {
+      if (!("__TAURI_INTERNALS__" in window)) {
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: "Open Chrome is available when Veylo runs inside Tauri." },
+        ]);
+        return;
+      }
+      try {
+        await invoke<string>("open_allowlisted_app", { app: "chrome" });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: `Could not open Chrome: ${detail}` },
+        ]);
+      }
+      return;
+    }
+
+    if (prompt === "Search my files") {
+      if (!("__TAURI_INTERNALS__" in window)) {
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: "Folder listing is available when Veylo runs inside Tauri." },
+        ]);
+        return;
+      }
+      try {
+        const names = await invoke<string[]>("list_folder_names", { folder: "downloads" });
+        setMessages((current) => [
+          ...current,
+          {
+            role: "assistant",
+            text: names.length
+              ? `Downloads entries: ${names.join(", ")}`
+              : "Downloads is empty.",
+          },
+        ]);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: `Could not list Downloads: ${detail}` },
+        ]);
+      }
+      return;
+    }
+
+    await sendCommand(prompt);
+  };
+
   return (
     <main className="flex min-h-screen w-full flex-col items-stretch bg-zinc-950 text-zinc-100">
       <header className="flex h-16 items-center justify-center border-b border-white/5 px-6">
@@ -108,7 +161,7 @@ export default function Home() {
       </section>
 
       <footer className="flex w-full flex-col items-center gap-3 px-4 pb-5">
-        <QuickActions onAction={sendCommand} />
+        <QuickActions onAction={handleQuickAction} />
         <div className="w-full">
           <CommandBar
             value={command}

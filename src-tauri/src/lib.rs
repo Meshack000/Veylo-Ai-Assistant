@@ -1,22 +1,125 @@
+fn load_project_env() {
+  for path in [".env.local", "frontend/.env.local", "../.env.local"] {
+    if std::path::Path::new(path).is_file() {
+      let _ = dotenvy::from_filename(path);
+    }
+  }
+}
+
 fn load_gemini_key() -> Result<String, String> {
+  load_project_env();
   if let Ok(key) = std::env::var("GEMINI_API_KEY") {
     if !key.trim().is_empty() {
       return Ok(key);
     }
   }
+  Err("GEMINI_API_KEY is not set".to_string())
+}
 
-  for path in [".env.local", "frontend/.env.local", "../.env.local"] {
-    if std::path::Path::new(path).is_file() {
-      dotenvy::from_filename(path).map_err(|error| format!("Failed to load {path}: {error}"))?;
-      if let Ok(key) = std::env::var("GEMINI_API_KEY") {
-        if !key.trim().is_empty() {
-          return Ok(key);
-        }
-      }
+fn gemini_model() -> String {
+  std::env::var("GEMINI_MODEL")
+    .ok()
+    .map(|model| model.trim().trim_start_matches("models/").to_string())
+    .filter(|model| !model.is_empty())
+    .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string())
+}
+
+fn home_directory() -> Result<std::path::PathBuf, String> {
+  if let Ok(profile) = std::env::var("USERPROFILE") {
+    if !profile.trim().is_empty() {
+      return Ok(std::path::PathBuf::from(profile));
     }
   }
+  if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+    let profile = format!("{drive}{path}");
+    if !profile.trim().is_empty() {
+      return Ok(std::path::PathBuf::from(profile));
+    }
+  }
+  Err("Could not determine the user's home directory".to_string())
+}
 
-  Err("GEMINI_API_KEY is not set".to_string())
+#[tauri::command]
+fn get_pc_summary() -> Result<serde_json::Value, String> {
+  let home = home_directory()?;
+  let username = std::env::var("USERNAME")
+    .ok()
+    .filter(|value| !value.trim().is_empty())
+    .or_else(|| std::env::var("USER").ok())
+    .filter(|value| !value.trim().is_empty());
+  let hostname = std::env::var("COMPUTERNAME")
+    .ok()
+    .filter(|value| !value.trim().is_empty())
+    .or_else(|| std::env::var("HOSTNAME").ok())
+    .filter(|value| !value.trim().is_empty());
+
+  Ok(serde_json::json!({
+    "os": std::env::consts::OS,
+    "arch": std::env::consts::ARCH,
+    "hostname": hostname,
+    "username": username,
+    "home": home,
+    "desktop": home.join("Desktop"),
+    "documents": home.join("Documents")
+  }))
+}
+
+#[tauri::command]
+fn list_folder_names(folder: String) -> Result<Vec<String>, String> {
+  let folder_key = folder.trim().to_lowercase();
+  if folder_key.contains("..") {
+    return Err("Folder must be desktop, downloads, or documents".to_string());
+  }
+  if !matches!(folder_key.as_str(), "desktop" | "downloads" | "documents") {
+    return Err("Folder must be desktop, downloads, or documents".to_string());
+  }
+
+  let folder_name = if folder_key == "desktop" {
+    "Desktop"
+  } else if folder_key == "downloads" {
+    "Downloads"
+  } else {
+    "Documents"
+  };
+  let path = home_directory()?.join(folder_name);
+  let entries = std::fs::read_dir(&path)
+    .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+
+  let mut names = Vec::new();
+  for entry in entries.flatten() {
+    if names.len() >= 50 {
+      break;
+    }
+    if let Some(name) = entry.file_name().to_str() {
+      names.push(name.to_string());
+    }
+  }
+  names.sort_by_key(|name| name.to_lowercase());
+  Ok(names)
+}
+
+#[tauri::command]
+fn open_allowlisted_app(app: String) -> Result<String, String> {
+  #[cfg(not(windows))]
+  {
+    let _ = app;
+    return Err("Allowlisted app launching is currently supported only on Windows".to_string());
+  }
+
+  #[cfg(windows)]
+  {
+    let executable = match app.trim().to_lowercase().as_str() {
+      "chrome" => "chrome.exe",
+      "explorer" => "explorer.exe",
+      "notepad" => "notepad.exe",
+      "calculator" => "calc.exe",
+      _ => return Err("App must be chrome, explorer, notepad, or calculator".to_string()),
+    };
+    std::process::Command::new(executable)
+      .spawn()
+      .map_err(|error| format!("Could not launch {executable}: {error}"))?;
+    Ok(format!("Opened {executable}"))
+  }
 }
 
 #[tauri::command]
@@ -27,8 +130,11 @@ async fn ask_veylo(prompt: String) -> Result<String, String> {
   }
 
   let api_key = load_gemini_key()?;
+  let model = gemini_model();
+  let endpoint_path = format!("/v1beta/models/{model}:generateContent");
+  let endpoint = format!("https://generativelanguage.googleapis.com{endpoint_path}");
   let response = reqwest::Client::new()
-    .post("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")
+    .post(endpoint)
     .header("x-goog-api-key", api_key)
     .json(&serde_json::json!({
       "contents": [{
@@ -50,7 +156,9 @@ async fn ask_veylo(prompt: String) -> Result<String, String> {
       .pointer("/error/message")
       .and_then(serde_json::Value::as_str)
       .unwrap_or("Gemini returned an error");
-    return Err(format!("Gemini error ({status}): {message}"));
+    return Err(format!(
+      "Gemini error (model: {model}, endpoint: {endpoint_path}, status: {status}): {message}"
+    ));
   }
 
   body.pointer("/candidates/0/content/parts/0/text")
@@ -72,7 +180,12 @@ pub fn run() {
       }
       Ok(())
     })
-    .invoke_handler(tauri::generate_handler![ask_veylo])
+    .invoke_handler(tauri::generate_handler![
+      ask_veylo,
+      get_pc_summary,
+      list_folder_names,
+      open_allowlisted_app
+    ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
 }
