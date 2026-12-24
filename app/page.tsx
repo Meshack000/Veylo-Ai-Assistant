@@ -66,10 +66,6 @@ export default function Home() {
       isListeningRef.current = false;
       setIsListening(false);
       setOrbState("idle");
-      if (voiceTranscriptRef.current.trim()) {
-        void sendCommand(voiceTranscriptRef.current);
-        voiceTranscriptRef.current = "";
-      }
       return;
     }
 
