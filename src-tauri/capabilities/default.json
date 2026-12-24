@@ -6,10 +6,6 @@
     "main"
   ],
   "permissions": [
-    "core:default",
-    "allow-ask_veylo",
-    "allow-get_pc_summary",
-    "allow-list_folder_names",
-    "allow-open_allowlisted_app"
+    "core:default"
   ]
 }
