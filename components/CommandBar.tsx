@@ -25,7 +25,7 @@ export function CommandBar({
         event.preventDefault();
         if (!disabled && value.trim()) onSubmit();
       }}
-      className="mx-auto flex w-full max-w-xl items-center gap-2 rounded-2xl border border-white/15 bg-zinc-900/80 p-2 shadow-2xl shadow-black/30 backdrop-blur-md"
+      className="mx-auto flex w-full max-w-xl items-center gap-2 rounded-2xl border border-white/15 bg-zinc-900/90 p-2 text-zinc-100 shadow-2xl shadow-black/30 backdrop-blur-md"
     >
       <button
         type="button"
@@ -42,7 +42,7 @@ export function CommandBar({
         onChange={(event) => onChange(event.target.value)}
         disabled={disabled}
         placeholder="Ask Veylo or give a laptop command..."
-        className="min-w-0 flex-1 bg-transparent px-1 text-sm text-zinc-100 outline-none placeholder:text-zinc-500 disabled:opacity-60"
+        className="min-w-0 flex-1 border-0 bg-transparent px-1 text-sm text-zinc-100 outline-none placeholder:text-zinc-500 disabled:opacity-60"
       />
       <button
         type="submit"

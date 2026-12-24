@@ -57,12 +57,12 @@ export default function Home() {
   };
 
   return (
-    <main className="flex min-h-screen flex-col bg-zinc-950 text-zinc-100">
+    <main className="flex min-h-screen w-full flex-col items-stretch bg-zinc-950 text-zinc-100">
       <header className="flex h-16 items-center justify-center border-b border-white/5 px-6">
         <h1 className="text-xs font-medium tracking-[0.32em] text-zinc-300">VEYLO AI</h1>
       </header>
 
-      <section className="flex flex-1 flex-col items-center justify-center gap-5 px-6 py-8">
+      <section className="flex flex-1 flex-col items-center justify-center gap-5 overflow-visible px-6 py-8">
         <VoiceOrb state={orbState} />
 
         <AnimatePresence>
@@ -105,16 +105,18 @@ export default function Home() {
         </AnimatePresence>
       </section>
 
-      <footer className="flex flex-col gap-3 px-4 pb-5">
+      <footer className="flex w-full flex-col items-center gap-3 px-4 pb-5">
         <QuickActions onAction={sendCommand} />
-        <CommandBar
-          value={command}
-          onChange={setCommand}
-          onSubmit={() => sendCommand(command)}
-          isListening={isListening}
-          onToggleMic={toggleMic}
-          disabled={isProcessing}
-        />
+        <div className="w-full">
+          <CommandBar
+            value={command}
+            onChange={setCommand}
+            onSubmit={() => sendCommand(command)}
+            isListening={isListening}
+            onToggleMic={toggleMic}
+            disabled={isProcessing}
+          />
+        </div>
       </footer>
     </main>
   );
