@@ -9,7 +9,7 @@ type SpeechRecognitionLike = {
   abort: () => void;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onend: (() => void) | null;
- .onerror: ((event: { error: string }) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
 };
 
 type SpeechRecognitionEventLike = {
