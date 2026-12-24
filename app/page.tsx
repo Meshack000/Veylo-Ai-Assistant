@@ -1,5 +1,6 @@
 "use client";
 
+import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useState } from "react";
@@ -20,31 +21,32 @@ export default function Home() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [transcriptOpen, setTranscriptOpen] = useState(true);
 
-  const sendCommand = (text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed || isProcessing) return;
+  const sendCommand = async (text: string) => {
+    const clean = text.trim();
+    if (!clean || isProcessing) return;
 
     setCommand("");
-    setMessages((current) => [...current, { role: "user", text: trimmed }]);
+    setMessages((current) => [...current, { role: "user", text: clean }]);
     setIsProcessing(true);
-    setOrbState("listening");
+    setOrbState("thinking");
     setTranscriptOpen(true);
 
-    window.setTimeout(() => {
-      setOrbState("thinking");
-
-      window.setTimeout(() => {
-        setMessages((current) => [
-          ...current,
-          {
-            role: "assistant",
-            text: `Veylo is ready to handle "${trimmed}".`,
-          },
-        ]);
-        setOrbState("idle");
-        setIsProcessing(false);
-      }, 900);
-    }, 450);
+    try {
+      const response = await invoke<string>("ask_veylo", { prompt: clean });
+      setMessages((current) => [
+        ...current,
+        { role: "assistant", text: response.trim() || "Veylo returned an empty response." },
+      ]);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      setMessages((current) => [
+        ...current,
+        { role: "assistant", text: `Veylo couldn't complete that request: ${detail}` },
+      ]);
+    } finally {
+      setOrbState("idle");
+      setIsProcessing(false);
+    }
   };
 
   const toggleMic = () => {
