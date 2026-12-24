@@ -2,12 +2,13 @@
 
 import { motion } from "framer-motion";
 
-export type OrbState = "idle" | "listening" | "thinking";
+export type OrbState = "idle" | "listening" | "thinking" | "speaking";
 
 const scaleByState: Record<OrbState, number> = {
   idle: 1,
   listening: 1.08,
   thinking: 1.03,
+  speaking: 1.06,
 };
 
 export function VoiceOrb({ state }: { state: OrbState }) {
@@ -23,11 +24,17 @@ export function VoiceOrb({ state }: { state: OrbState }) {
           key={ring}
           className="absolute inset-0 rounded-full border border-white/10"
           animate={{
-            scale: state === "idle" ? [baseScale, baseScale + 0.04, baseScale] : [baseScale, baseScale + 0.08, baseScale],
-            opacity: state === "thinking" ? [0.28, 0.55, 0.28] : [0.18, 0.32, 0.18],
+            scale:
+              state === "idle"
+                ? [baseScale, baseScale + 0.04, baseScale]
+                : [baseScale, baseScale + (state === "speaking" ? 0.11 : 0.08), baseScale],
+            opacity:
+              state === "thinking" || state === "speaking"
+                ? [0.28, 0.55, 0.28]
+                : [0.18, 0.32, 0.18],
           }}
           transition={{
-            duration: state === "listening" ? 1.4 : state === "thinking" ? 1.8 : 4,
+            duration: state === "listening" ? 1.4 : state === "thinking" ? 1.8 : state === "speaking" ? 0.75 : 4,
             repeat: Infinity,
             ease: "easeInOut",
             delay: ring * 0.35,
@@ -41,8 +48,17 @@ export function VoiceOrb({ state }: { state: OrbState }) {
       >
         <motion.div
           className="absolute inset-[22%] rounded-full bg-white/10"
-          animate={{ scale: state === "thinking" ? [0.72, 1, 0.72] : [0.85, 1, 0.85] }}
-          transition={{ duration: state === "thinking" ? 1.1 : 3.2, repeat: Infinity, ease: "easeInOut" }}
+          animate={{
+            scale:
+              state === "thinking" || state === "speaking"
+                ? [0.72, 1, 0.72]
+                : [0.85, 1, 0.85],
+          }}
+          transition={{
+            duration: state === "thinking" ? 1.1 : state === "speaking" ? 0.65 : 3.2,
+            repeat: Infinity,
+            ease: "easeInOut",
+          }}
         />
       </motion.div>
     </div>

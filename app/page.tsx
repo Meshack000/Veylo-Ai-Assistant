@@ -1,12 +1,13 @@
 "use client";
 
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, VolumeX } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { CommandBar } from "@/components/CommandBar";
 import { QuickActions } from "@/components/QuickActions";
 import { OrbState, VoiceOrb } from "@/components/VoiceOrb";
+import { speak, startListening, stopSpeaking } from "@/lib/voice";
 
 type Message = {
   role: "user" | "assistant";
@@ -20,6 +21,9 @@ export default function Home() {
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const listeningStopRef = useRef<(() => void) | null>(null);
+  const voiceTranscriptRef = useRef("");
+  const isListeningRef = useRef(false);
 
   const sendCommand = async (text: string) => {
     const clean = text.trim();
@@ -33,29 +37,78 @@ export default function Home() {
 
     try {
       const response = await invoke<string>("ask_veylo", { prompt: clean });
+      const reply = response.trim() || "Veylo returned an empty response.";
       setMessages((current) => [
         ...current,
-        { role: "assistant", text: response.trim() || "Veylo returned an empty response." },
+        { role: "assistant", text: reply },
       ]);
+      speak(
+        reply,
+        () => setOrbState("speaking"),
+        () => setOrbState("idle"),
+      );
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       setMessages((current) => [
         ...current,
         { role: "assistant", text: `Veylo couldn't complete that request: ${detail}` },
       ]);
-    } finally {
       setOrbState("idle");
+    } finally {
       setIsProcessing(false);
     }
   };
 
   const toggleMic = () => {
     if (isProcessing) return;
-    setIsListening((current) => {
-      const next = !current;
-      setOrbState(next ? "listening" : "idle");
-      return next;
-    });
+    if (isListeningRef.current) {
+      listeningStopRef.current?.();
+      isListeningRef.current = false;
+      setIsListening(false);
+      setOrbState("idle");
+      if (voiceTranscriptRef.current.trim()) {
+        void sendCommand(voiceTranscriptRef.current);
+        voiceTranscriptRef.current = "";
+      }
+      return;
+    }
+
+    voiceTranscriptRef.current = "";
+    setCommand("");
+    setOrbState("listening");
+    isListeningRef.current = true;
+    setIsListening(true);
+    listeningStopRef.current = startListening(
+      (transcript) => {
+        voiceTranscriptRef.current = [voiceTranscriptRef.current, transcript].filter(Boolean).join(" ").trim();
+        setCommand(voiceTranscriptRef.current);
+      },
+      () => {
+        isListeningRef.current = false;
+        setIsListening(false);
+        if (voiceTranscriptRef.current.trim()) {
+          const transcript = voiceTranscriptRef.current;
+          voiceTranscriptRef.current = "";
+          void sendCommand(transcript);
+        } else {
+          setOrbState("idle");
+        }
+      },
+      (error) => {
+        isListeningRef.current = false;
+        setIsListening(false);
+        setOrbState("idle");
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: `Microphone unavailable: ${error}` },
+        ]);
+      },
+    );
+  };
+
+  const muteSpeaking = () => {
+    stopSpeaking();
+    setOrbState("idle");
   };
 
   const handleQuickAction = async (prompt: string) => {
@@ -162,6 +215,16 @@ export default function Home() {
 
       <footer className="flex w-full flex-col items-center gap-3 px-4 pb-5">
         <QuickActions onAction={handleQuickAction} />
+        {orbState === "speaking" && (
+          <button
+            type="button"
+            onClick={muteSpeaking}
+            className="flex items-center gap-2 rounded-full border border-white/10 bg-zinc-900/80 px-3 py-2 text-xs text-zinc-300"
+          >
+            <VolumeX size={14} />
+            Stop Speaking
+          </button>
+        )}
         <div className="w-full">
           <CommandBar
             value={command}
