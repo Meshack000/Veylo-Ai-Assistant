@@ -45,11 +45,19 @@ export default function Home() {
     const folderIntent =
       lower.includes("downloads") &&
       (lower.includes("list") || lower.includes("show") || lower.includes("what"));
-    const openChromeIntent =
-      lower.includes("open chrome") ||
-      (lower.includes("open") && lower.includes("chrome"));
+    const openAppIntent =
+      lower === "open" ||
+      lower.startsWith("open ") ||
+      lower.includes(" open ");
+    const openAppName = openAppIntent
+      ? clean
+          .toLowerCase()
+          .slice(clean.toLowerCase().indexOf("open") + 4)
+          .trim()
+          .replace(/^the\s+/, "")
+      : "";
 
-    if (pcIntent || folderIntent || openChromeIntent) {
+    if (pcIntent || folderIntent || openAppIntent) {
       try {
         let reply: string;
         if (pcIntent) {
@@ -58,8 +66,10 @@ export default function Home() {
         } else if (folderIntent) {
           const names = await invoke<string[]>("list_folder_names", { folder: "downloads" });
           reply = names.length ? `Downloads entries: ${names.join(", ")}` : "Downloads is empty.";
+        } else if (openAppName) {
+          reply = await invoke<string>("open_app", { app: openAppName });
         } else {
-          reply = await invoke<string>("open_allowlisted_app", { app: "chrome" });
+          reply = "Which app should I open?";
         }
         setMessages((current) => [...current, { role: "assistant", text: reply }]);
         speak(reply, () => setOrbState("speaking"), () => setOrbState("idle"));
