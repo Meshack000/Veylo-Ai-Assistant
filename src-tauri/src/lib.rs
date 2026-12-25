@@ -238,10 +238,10 @@ fn registered_app_path(query: &str) -> Option<std::path::PathBuf> {
       let command: String = subkey.get_value("").unwrap_or_default();
       if app_matches(&name, query) {
         let executable = command.trim().trim_matches('"');
-        let executable = executable
-          .to_lowercase()
+        let lowercase = executable.to_lowercase();
+        let executable = lowercase
           .find(".exe")
-          .map(|end| &executable[..end + 4])
+          .map(|end| executable[..end + 4].trim_start_matches('"'))
           .unwrap_or(executable)
           .trim_start_matches('"');
         let path = std::path::PathBuf::from(executable);
