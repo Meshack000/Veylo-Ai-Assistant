@@ -897,6 +897,64 @@ fn open_app(app: String) -> Result<String, String> {
   }
 }
 
+#[tauri::command]
+fn close_app(app: String) -> Result<String, String> {
+  #[cfg(not(windows))]
+  {
+    let _ = app;
+    return Err("Closing apps is supported only on Windows".to_string());
+  }
+
+  #[cfg(windows)]
+  {
+    let mut app = app.trim().to_lowercase();
+    for filler in [
+      "the ", "app ", "application ", "for screenshot", "on my taskbar", "for me",
+      "please", "close", "can you", "could you",
+    ] {
+      app = app.replace(filler, " ").trim().to_string();
+    }
+    app = app.split_whitespace().collect::<Vec<_>>().join(" ");
+    app = if app.contains("snipping") {
+      "snipping tool".to_string()
+    } else {
+      app
+    };
+    let process_name = match app.as_str() {
+      "chrome" | "google chrome" => "chrome",
+      "edge" | "microsoft edge" => "msedge",
+      "notepad" => "notepad",
+      "calculator" | "calc" => "calculator",
+      "code" | "vs code" | "visual studio code" => "code",
+      "spotify" => "spotify",
+      "discord" => "discord",
+      "obs" | "obs studio" => "obs64",
+      "task manager" => "taskmgr",
+      "explorer" | "file explorer" => "explorer",
+      "snipping tool" | "snip and sketch" => "SnippingTool",
+      _ => return Err(format!("Close app '{app}' is not in the allowlist")),
+    };
+
+    let system_root = std::env::var("SystemRoot")
+      .map(std::path::PathBuf::from)
+      .map_err(|_| "SystemRoot is unavailable".to_string())?;
+    let output = std::process::Command::new(system_root.join(r"System32\taskkill.exe"))
+      .args(["/IM", &format!("{process_name}.exe"), "/T", "/F"])
+      .output()
+      .map_err(|error| format!("Could not close app: {error}"))?;
+    if output.status.success() {
+      Ok(format!("Closed {app}"))
+    } else {
+      let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+      if stderr.contains("not found") || stderr.contains("no running") {
+        Ok(format!("{app} was not running"))
+      } else {
+        Err(format!("Could not close {app}: {stderr}"))
+      }
+    }
+  }
+}
+
 fn gemini_text(body: &serde_json::Value) -> Option<String> {
   body.pointer("/candidates/0/content/parts/0/text")
     .and_then(serde_json::Value::as_str)
@@ -1068,6 +1126,10 @@ fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json
       let app = args.get("app").and_then(serde_json::Value::as_str).unwrap_or("");
       Ok(serde_json::json!(open_app(app.to_string())?))
     }
+    "close_app" => {
+      let app = args.get("app").and_then(serde_json::Value::as_str).unwrap_or("");
+      Ok(serde_json::json!(close_app(app.to_string())?))
+    }
     "find_and_open_profile" => {
       let query = args.get("query").and_then(serde_json::Value::as_str).unwrap_or("");
       find_and_open_profile(query.to_string())
@@ -1112,6 +1174,10 @@ fn find_case_insensitive(text: &str, needle: &str) -> Option<usize> {
 
 fn fast_local_intent(prompt: &str) -> Option<(&'static str, serde_json::Value)> {
   let lower = prompt.to_lowercase();
+  if lower.starts_with("close ") {
+    let app = prompt.get("close ".len()..)?.trim().trim_end_matches(['.', '!', '?']);
+    return (!app.is_empty()).then(|| ("close_app", serde_json::json!({"app": app})));
+  }
   if lower.contains("brightness")
     || lower.contains("rightness")
     || lower.contains("brighness")
@@ -1233,7 +1299,7 @@ fn local_tool_reply(tool: &str, result: &serde_json::Value) -> String {
       .unwrap_or_else(|| "I could not read that folder.".to_string()),
     "lock_pc" => "Locking the PC.".to_string(),
     "create_desktop_folder" => "Done — folder created.".to_string(),
-    "open_app" | "open_allowlisted_app" => "Done.".to_string(),
+    "open_app" | "open_allowlisted_app" | "close_app" => "Done.".to_string(),
     "set_volume" => "Done.".to_string(),
     "set_brightness" => "Done.".to_string(),
     "find_and_open_profile" | "find_and_open_pc" => "Done.".to_string(),
@@ -1262,7 +1328,7 @@ async fn ask_veylo(prompt: String, context: Option<String>) -> Result<serde_json
   }
 
   let tool_prompt = format!(
-    "{context_prefix}You are Veylo. Reply normally and conversationally when the user asks a question or chats. Use a tool only when the request clearly requires current local PC information or a PC action. Available tools: lock_pc(args {{}}), get_pc_time(args {{}}), set_volume(args {{action:\"up\"|\"down\"|\"mute\"|\"0..100\"}}), set_brightness(args {{action:\"up\"|\"down\"|\"0..100\"}}), create_desktop_folder(args {{name, parent?}}), get_pc_summary(args {{}}), list_folder_names(args {{folder}}), open_allowlisted_app(args {{app}}), open_app(args {{app}}), find_and_open_profile(args {{query}}), find_and_open_pc(args {{query}}). If a tool is needed, respond ONLY with JSON {{\"tool\":\"tool_name\",\"args\":{{...}}}}. Otherwise respond ONLY with JSON {{\"reply\":\"...\"}}. Never choose get_pc_summary for ordinary conversation or when the user is not asking about this PC. Never claim an action occurred unless a tool was executed. User request: {prompt}"
+    "{context_prefix}You are Veylo. Reply normally and conversationally when the user asks a question or chats. Use a tool only when the request clearly requires current local PC information or a PC action. Available tools: lock_pc(args {{}}), get_pc_time(args {{}}), set_volume(args {{action:\"up\"|\"down\"|\"mute\"|\"0..100\"}}), set_brightness(args {{action:\"up\"|\"down\"|\"0..100\"}}), create_desktop_folder(args {{name, parent?}}), get_pc_summary(args {{}}), list_folder_names(args {{folder}}), open_allowlisted_app(args {{app}}), open_app(args {{app}}), close_app(args {{app}}), find_and_open_profile(args {{query}}), find_and_open_pc(args {{query}}). Use close_app for closing allowlisted running apps. If a tool is needed, respond ONLY with JSON {{\"tool\":\"tool_name\",\"args\":{{...}}}}. Otherwise respond ONLY with JSON {{\"reply\":\"...\"}}. Never choose get_pc_summary for ordinary conversation or when the user is not asking about this PC. Never claim an action occurred unless a tool was executed. User request: {prompt}"
   );
   let first = gemini_request(&tool_prompt).await?;
   let parsed = parse_json_object(&first)
@@ -1311,6 +1377,7 @@ pub fn run() {
       list_folder_names,
       open_allowlisted_app,
       open_app,
+      close_app,
       get_pc_time,
       lock_pc,
       execute_veylo_action,
