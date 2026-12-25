@@ -608,7 +608,10 @@ async fn gemini_request(prompt: &str) -> Result<String, String> {
   let model = gemini_model();
   let endpoint_path = format!("/v1beta/models/{model}:generateContent");
   let endpoint = format!("https://generativelanguage.googleapis.com{endpoint_path}");
-  let response = reqwest::Client::new()
+  let response = reqwest::Client::builder()
+    .timeout(std::time::Duration::from_secs(12))
+    .build()
+    .map_err(|error| format!("Could not create Gemini client: {error}"))?
     .post(endpoint)
     .header("x-goog-api-key", api_key)
     .json(&serde_json::json!({
@@ -685,11 +688,101 @@ fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json
   }
 }
 
+fn strip_prefix_ci(text: &str, prefix: &str) -> Option<&str> {
+  text.get(..prefix.len())
+    .filter(|candidate| candidate.to_lowercase() == prefix.to_lowercase())
+    .map(|_| &text[prefix.len()..])
+}
+
+fn find_case_insensitive(text: &str, needle: &str) -> Option<usize> {
+  let lower = text.to_lowercase();
+  let needle = needle.to_lowercase();
+  lower.find(&needle)
+}
+
+fn fast_local_intent(prompt: &str) -> Option<(&'static str, serde_json::Value)> {
+  let lower = prompt.to_lowercase();
+  if lower.contains("what time") || lower.contains("current time") || lower.contains("what is the time") {
+    return Some(("get_pc_time", serde_json::json!({})));
+  }
+
+  if lower.starts_with("create ") {
+    let create_index = find_case_insensitive(prompt, "create")?;
+    let mut remainder = prompt.get(create_index + "create".len()..)?.trim();
+    if let Some(rest) = strip_prefix_ci(remainder, "a ") {
+      remainder = rest.trim();
+    }
+    for prefix in ["subfolder ", "folder "] {
+      if let Some(rest) = strip_prefix_ci(remainder, prefix) {
+        remainder = rest.trim();
+        break;
+      }
+    }
+
+    for separator in [" inside ", " in ", " under ", " within "] {
+      if let Some(index) = find_case_insensitive(remainder, separator) {
+        let name = remainder.get(..index)?.trim();
+        let parent = remainder.get(index + separator.len()..)?.trim();
+        if !name.is_empty() && !parent.is_empty() {
+          return Some(("create_desktop_folder", serde_json::json!({"name": name, "parent": parent.trim_end_matches(['.', '!', '?'])})));
+        }
+      }
+    }
+
+    if let Some(name) = remainder.split_once("named ").map(|(_, name)| name).or_else(|| {
+      remainder.strip_prefix("called ").or_else(|| Some(remainder))
+    }) {
+      let name = name.trim().trim_end_matches(['.', '!', '?']);
+      if !name.is_empty() {
+        return Some(("create_desktop_folder", serde_json::json!({"name": name})));
+      }
+    }
+  }
+
+  if lower.starts_with("find and open ") {
+    let query = prompt.get("find and open ".len()..)?.trim().trim_end_matches(['.', '!', '?']);
+    return (!query.is_empty()).then(|| ("find_and_open_pc", serde_json::json!({"query": query})));
+  }
+
+  if lower.starts_with("open ") {
+    let app = prompt.get("open ".len()..)?.trim().trim_end_matches(['.', '!', '?']);
+    return (!app.is_empty()).then(|| ("open_app", serde_json::json!({"app": app})));
+  }
+
+  None
+}
+
+fn local_tool_reply(tool: &str, result: &serde_json::Value) -> String {
+  match tool {
+    "get_pc_time" => result.as_str()
+      .map(|time| format!("The local time is {time}."))
+      .unwrap_or_else(|| "I got the local time.".to_string()),
+    "create_desktop_folder" => result.as_str()
+      .map(|path| format!("Created {path}."))
+      .unwrap_or_else(|| "The folder was created.".to_string()),
+    "open_app" | "open_allowlisted_app" => "The app should now be open.",
+    "find_and_open_profile" | "find_and_open_pc" => result.get("matched")
+      .and_then(serde_json::Value::as_str)
+      .map(|path| format!("Opened {path}."))
+      .unwrap_or_else(|| "I opened the best match.".to_string()),
+    _ => "The local action completed.",
+  }
+}
+
 #[tauri::command]
 async fn ask_veylo(prompt: String) -> Result<serde_json::Value, String> {
   let prompt = prompt.trim();
   if prompt.is_empty() {
     return Err("Prompt cannot be empty".to_string());
+  }
+
+  if let Some((tool, args)) = fast_local_intent(prompt) {
+    let result = execute_local_tool(tool, &args)?;
+    return Ok(serde_json::json!({
+      "reply": local_tool_reply(tool, &result),
+      "tool_used": tool,
+      "result": result
+    }));
   }
 
   let tool_prompt = format!(
@@ -707,16 +800,11 @@ async fn ask_veylo(prompt: String) -> Result<serde_json::Value, String> {
     .ok_or_else(|| "Gemini tool response has no tool name".to_string())?;
   let args = parsed.get("args").cloned().unwrap_or(serde_json::json!({}));
   let result = execute_local_tool(tool, &args)?;
-
-  let follow_up = format!(
-    "A local tool was executed successfully. Tool: {tool}. Arguments: {args}. Result: {result}. Return ONLY JSON {{\"reply\":\"concise spoken reply\"}}. User request: {prompt}"
-  );
-  let second = gemini_request(&follow_up).await?;
-  let reply = parse_json_object(&second)
-    .and_then(|value| value.get("reply").and_then(serde_json::Value::as_str).map(str::to_string))
-    .unwrap_or_else(|| "The local action completed.".to_string());
-
-  Ok(serde_json::json!({"reply": reply, "tool_used": tool, "result": result}))
+  Ok(serde_json::json!({
+    "reply": local_tool_reply(tool, &result),
+    "tool_used": tool,
+    "result": result
+  }))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
