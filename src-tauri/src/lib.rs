@@ -39,6 +39,42 @@ fn home_directory() -> Result<std::path::PathBuf, String> {
   Err("Could not determine the user's home directory".to_string())
 }
 
+fn history_file() -> Result<std::path::PathBuf, String> {
+  let app_data = std::env::var("APPDATA")
+    .or_else(|_| std::env::var("LOCALAPPDATA"))
+    .map(std::path::PathBuf::from)
+    .map_err(|_| "Could not resolve application data directory".to_string())?;
+  Ok(app_data.join("Veylo").join("history.json"))
+}
+
+#[tauri::command]
+fn get_task_history() -> Result<Vec<serde_json::Value>, String> {
+  let path = history_file()?;
+  let Ok(contents) = std::fs::read_to_string(path) else {
+    return Ok(Vec::new());
+  };
+  serde_json::from_str(&contents).map_err(|error| format!("Could not read task history: {error}"))
+}
+
+#[tauri::command]
+fn record_task(prompt: String, reply: String, tool_used: Option<String>) -> Result<(), String> {
+  let path = history_file()?;
+  if let Some(parent) = path.parent() {
+    std::fs::create_dir_all(parent)
+      .map_err(|error| format!("Could not create history directory: {error}"))?;
+  }
+  let mut history = get_task_history().unwrap_or_default();
+  history.insert(0, serde_json::json!({
+    "timestamp": chrono::Local::now().to_rfc3339(),
+    "prompt": prompt,
+    "reply": reply,
+    "tool_used": tool_used
+  }));
+  history.truncate(100);
+  std::fs::write(&path, serde_json::to_vec_pretty(&history).map_err(|error| error.to_string())?)
+    .map_err(|error| format!("Could not save task history: {error}"))
+}
+
 fn levenshtein(left: &str, right: &str) -> usize {
   let left: Vec<char> = left.chars().collect();
   let right: Vec<char> = right.chars().collect();
@@ -832,7 +868,9 @@ pub fn run() {
       get_pc_time,
       create_desktop_folder,
       find_and_open_profile,
-      find_and_open_pc
+      find_and_open_pc,
+      get_task_history,
+      record_task
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
