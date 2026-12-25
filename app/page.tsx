@@ -21,6 +21,8 @@ export default function Home() {
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const [shellCommand, setShellCommand] = useState("");
+  const [shellOutput, setShellOutput] = useState("");
   const listeningStopRef = useRef<(() => void) | null>(null);
   const voiceTranscriptRef = useRef("");
   const isListeningRef = useRef(false);
@@ -105,6 +107,28 @@ export default function Home() {
   const muteSpeaking = () => {
     stopSpeaking();
     setOrbState("idle");
+  };
+
+  const runShell = async (confirmed = false) => {
+    const command = shellCommand.trim();
+    if (!command) return;
+    try {
+      const result = await invoke<{ exitCode: number | null; stdout: string; stderr: string }>(
+        "run_shell",
+        { command, confirmed },
+      );
+      setShellOutput(
+        [result.stdout, result.stderr].filter(Boolean).join("\n") ||
+          `Command exited with code ${result.exitCode ?? "unknown"}.`,
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (detail.startsWith("CONFIRMATION_REQUIRED:") && window.confirm(detail.slice("CONFIRMATION_REQUIRED:".length))) {
+        await runShell(true);
+        return;
+      }
+      setShellOutput(detail);
+    }
   };
 
   const handleQuickAction = async (prompt: string) => {
@@ -221,6 +245,29 @@ export default function Home() {
             Stop Speaking
           </button>
         )}
+        <details className="w-full max-w-xl rounded-2xl border border-white/10 bg-zinc-900/70 p-3 text-xs text-zinc-300">
+          <summary className="cursor-pointer">PC Shell Actions</summary>
+          <div className="mt-3 flex gap-2">
+            <input
+              value={shellCommand}
+              onChange={(event) => setShellCommand(event.target.value)}
+              placeholder="Enter a Windows command..."
+              className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/30 px-3 py-2 outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => void runShell()}
+              className="rounded-xl bg-zinc-100 px-3 py-2 text-zinc-950"
+            >
+              Run
+            </button>
+          </div>
+          {shellOutput && (
+            <pre className="mt-3 max-h-32 overflow-auto whitespace-pre-wrap rounded-xl bg-black/40 p-3 text-zinc-400">
+              {shellOutput}
+            </pre>
+          )}
+        </details>
         <div className="w-full">
           <CommandBar
             value={command}
