@@ -12,6 +12,7 @@ import { speak, startListening, stopSpeaking } from "@/lib/voice";
 type Message = {
   role: "user" | "assistant";
   text: string;
+  toolUsed?: string | null;
 };
 
 export default function Home() {
@@ -35,63 +36,15 @@ export default function Home() {
     setOrbState("thinking");
     setTranscriptOpen(true);
 
-    const lower = clean.toLowerCase();
-    const pcIntent =
-      lower.includes("pc summary") ||
-      lower.includes("system info") ||
-      lower.includes("computer info") ||
-      lower.includes("what pc") ||
-      lower.includes("what computer");
-    const folderIntent =
-      lower.includes("downloads") &&
-      (lower.includes("list") || lower.includes("show") || lower.includes("what"));
-    const openAppIntent =
-      lower === "open" ||
-      lower.startsWith("open ") ||
-      lower.includes(" open ");
-    const openAppName = openAppIntent
-      ? clean
-          .toLowerCase()
-          .slice(clean.toLowerCase().indexOf("open") + 4)
-          .trim()
-          .replace(/^the\s+/, "")
-      : "";
-
-    if (pcIntent || folderIntent || openAppIntent) {
-      try {
-        let reply: string;
-        if (pcIntent) {
-          const summary = await invoke<Record<string, unknown>>("get_pc_summary");
-          reply = `OS: ${String(summary.os ?? "unknown")}; architecture: ${String(summary.arch ?? "unknown")}; hostname: ${String(summary.hostname ?? "unknown")}; username: ${String(summary.username ?? "unknown")}; home: ${String(summary.home ?? "unknown")}.`;
-        } else if (folderIntent) {
-          const names = await invoke<string[]>("list_folder_names", { folder: "downloads" });
-          reply = names.length ? `Downloads entries: ${names.join(", ")}` : "Downloads is empty.";
-        } else if (openAppName) {
-          reply = await invoke<string>("open_app", { app: openAppName });
-        } else {
-          reply = "Which app should I open?";
-        }
-        setMessages((current) => [...current, { role: "assistant", text: reply }]);
-        speak(reply, () => setOrbState("speaking"), () => setOrbState("idle"));
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        setMessages((current) => [
-          ...current,
-          { role: "assistant", text: `PC action failed: ${detail}` },
-        ]);
-        setOrbState("idle");
-      } finally {
-        setIsProcessing(false);
-      }
-      return;
-    }
-
     try {
-      const response = await invoke<string>("ask_veylo", { prompt: clean });
-      const reply = response.trim() || "Veylo returned an empty response.";
+      const response = await invoke<{ reply: string; tool_used: string | null; result: unknown }>(
+        "ask_veylo",
+        { prompt: clean },
+      );
+      const reply = response.reply.trim() || "Veylo returned an empty response.";
       setMessages((current) => [
         ...current,
-        { role: "assistant", text: reply },
+        { role: "assistant", text: reply, toolUsed: response.tool_used },
       ]);
       speak(
         reply,
@@ -160,51 +113,12 @@ export default function Home() {
 
   const handleQuickAction = async (prompt: string) => {
     if (prompt === "Open Chrome") {
-      if (!("__TAURI_INTERNALS__" in window)) {
-        setMessages((current) => [
-          ...current,
-          { role: "assistant", text: "Open Chrome is available when Veylo runs inside Tauri." },
-        ]);
-        return;
-      }
-      try {
-        await invoke<string>("open_allowlisted_app", { app: "chrome" });
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        setMessages((current) => [
-          ...current,
-          { role: "assistant", text: `Could not open Chrome: ${detail}` },
-        ]);
-      }
+      await sendCommand(prompt);
       return;
     }
 
     if (prompt === "Search my files") {
-      if (!("__TAURI_INTERNALS__" in window)) {
-        setMessages((current) => [
-          ...current,
-          { role: "assistant", text: "Folder listing is available when Veylo runs inside Tauri." },
-        ]);
-        return;
-      }
-      try {
-        const names = await invoke<string[]>("list_folder_names", { folder: "downloads" });
-        setMessages((current) => [
-          ...current,
-          {
-            role: "assistant",
-            text: names.length
-              ? `Downloads entries: ${names.join(", ")}`
-              : "Downloads is empty.",
-          },
-        ]);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        setMessages((current) => [
-          ...current,
-          { role: "assistant", text: `Could not list Downloads: ${detail}` },
-        ]);
-      }
+      await sendCommand(prompt);
       return;
     }
 
@@ -250,6 +164,11 @@ export default function Home() {
                       <span className="mr-2 text-[10px] uppercase tracking-wider text-zinc-600">
                         {message.role === "user" ? "You" : "Veylo"}
                       </span>
+                      {message.role === "assistant" && message.toolUsed && (
+                        <span className="mr-2 rounded-full border border-white/10 px-2 py-0.5 text-[9px] uppercase text-zinc-500">
+                          tool: {message.toolUsed}
+                        </span>
+                      )}
                       {message.text}
                     </p>
                   ))}
