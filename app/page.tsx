@@ -55,6 +55,23 @@ export default function Home() {
     }
   };
 
+  const deleteDesktopIntent = (prompt: string) => {
+    const lower = prompt.toLowerCase();
+    const deleteIndex = ["delete", "remove"].map((word) => lower.indexOf(word)).find((index) => index >= 0);
+    if (deleteIndex === undefined) return null;
+    let remainder = prompt.slice(deleteIndex + (lower.slice(deleteIndex).startsWith("delete") ? 6 : 6)).trim();
+    for (const location of [" on my desktop", " on the desktop", " on desktop", " from my desktop", " from desktop"]) {
+      const locationIndex = remainder.toLowerCase().indexOf(location);
+      if (locationIndex >= 0) {
+        remainder = remainder.slice(0, locationIndex).trim();
+        break;
+      }
+    }
+    remainder = remainder.replace(/^(the|a|an)\s+/i, "").trim();
+    remainder = remainder.replace(/\s+(folder|file)$/i, "").trim();
+    return remainder || null;
+  };
+
   const sendCommand = async (text: string) => {
     const clean = text.trim();
     if (!clean || isProcessing) return;
@@ -64,6 +81,55 @@ export default function Home() {
     setIsProcessing(true);
     setOrbState("thinking");
     setTranscriptOpen(true);
+
+    const deleteName = deleteDesktopIntent(clean);
+    if (deleteName) {
+      try {
+        try {
+          await invoke<string>("delete_desktop_entry", {
+            name: deleteName,
+            parent: null,
+            confirmed: false,
+          });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (!detail.includes("CONFIRMATION_REQUIRED")) throw error;
+          if (!window.confirm(detail.replace(/^.*CONFIRMATION_REQUIRED:/, "Confirm deletion: "))) {
+            const reply = "Cancelled.";
+            setMessages((current) => [
+              ...current,
+              { role: "assistant", text: reply, toolUsed: "delete_desktop_entry" },
+            ]);
+            rememberTask(clean, reply, "delete_desktop_entry");
+            setOrbState("idle");
+            setIsProcessing(false);
+            return;
+          }
+          await invoke<string>("delete_desktop_entry", {
+            name: deleteName,
+            parent: null,
+            confirmed: true,
+          });
+        }
+        const reply = "Done.";
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: reply, toolUsed: "delete_desktop_entry" },
+        ]);
+        rememberTask(clean, reply, "delete_desktop_entry");
+        speak(reply, () => setOrbState("speaking"), () => setOrbState("idle"));
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: `Delete failed: ${detail}`, toolUsed: "delete_desktop_entry" },
+        ]);
+        setOrbState("idle");
+      } finally {
+        setIsProcessing(false);
+      }
+      return;
+    }
 
     try {
       const response = await invoke<{ reply: string; tool_used: string | null; result: unknown }>(

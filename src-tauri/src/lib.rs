@@ -384,6 +384,55 @@ fn create_desktop_folder(name: String, parent: Option<String>) -> Result<String,
 }
 
 #[tauri::command]
+fn delete_desktop_entry(name: String, parent: Option<String>, confirmed: bool) -> Result<String, String> {
+  let name = name.trim();
+  if name.is_empty()
+    || matches!(name, "." | "..")
+    || name.contains(['/', '\\'])
+    || name.len() >= 2 && name.as_bytes()[1] == b':'
+  {
+    return Err("Invalid folder or file name".to_string());
+  }
+
+  let desktop = std::env::var("USERPROFILE")
+    .ok()
+    .map(std::path::PathBuf::from)
+    .map(|home| home.join("Desktop"))
+    .ok_or_else(|| "Could not resolve Desktop directory".to_string())?;
+  let mut folder = desktop;
+  if let Some(parent) = parent {
+    let parent = parent.trim();
+    if parent.is_empty()
+      || matches!(parent, "." | "..")
+      || parent.contains(['/', '\\'])
+      || parent.len() >= 2 && parent.as_bytes()[1] == b':'
+    {
+      return Err("Invalid parent folder name".to_string());
+    }
+    folder = closest_child(&folder, parent)
+      .ok_or_else(|| format!("Desktop parent '{parent}' was not found"))?;
+  }
+  let target = closest_child(&folder, name)
+    .ok_or_else(|| format!("Desktop entry '{name}' was not found"))?;
+  if !target.starts_with(&folder) {
+    return Err("Resolved entry escaped the requested Desktop folder".to_string());
+  }
+  if !confirmed {
+    return Err(format!("CONFIRMATION_REQUIRED:Delete {}", target.display()));
+  }
+  let target_metadata = std::fs::symlink_metadata(&target)
+    .map_err(|error| format!("Could not inspect Desktop entry: {error}"))?;
+  if target_metadata.is_dir() {
+    std::fs::remove_dir_all(&target)
+      .map_err(|error| format!("Could not delete folder: {error}"))?;
+  } else {
+    std::fs::remove_file(&target)
+      .map_err(|error| format!("Could not delete file: {error}"))?;
+  }
+  Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn get_pc_summary() -> Result<serde_json::Value, String> {
   let home = home_directory()?;
   let username = std::env::var("USERNAME")
@@ -870,7 +919,8 @@ pub fn run() {
       find_and_open_profile,
       find_and_open_pc,
       get_task_history,
-      record_task
+      record_task,
+      delete_desktop_entry
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
