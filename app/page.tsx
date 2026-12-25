@@ -59,16 +59,24 @@ export default function Home() {
     const lower = prompt.toLowerCase();
     const deleteIndex = ["delete", "remove"].map((word) => lower.indexOf(word)).find((index) => index >= 0);
     if (deleteIndex === undefined) return null;
-    let remainder = prompt.slice(deleteIndex + (lower.slice(deleteIndex).startsWith("delete") ? 6 : 6)).trim();
-    for (const location of [" on my desktop", " on the desktop", " on desktop", " from my desktop", " from desktop"]) {
+    let remainder = prompt
+      .slice(deleteIndex + (lower.slice(deleteIndex).startsWith("delete") ? "delete".length : "remove".length))
+      .trim();
+    for (const location of [" from the desktop", " on my desktop", " on the desktop", " on desktop", " from my desktop", " from desktop"]) {
       const locationIndex = remainder.toLowerCase().indexOf(location);
       if (locationIndex >= 0) {
         remainder = remainder.slice(0, locationIndex).trim();
         break;
       }
     }
-    remainder = remainder.replace(/^(the|a|an)\s+/i, "").trim();
-    remainder = remainder.replace(/\s+(folder|file)$/i, "").trim();
+    remainder = remainder
+      .replace(/^(the|a|an)\s+/i, "")
+      .replace(/^folder\s+(called|named)\s+/i, "")
+      .replace(/^file\s+(called|named)\s+/i, "")
+      .replace(/^called\s+/i, "")
+      .replace(/^named\s+/i, "")
+      .replace(/\s+(folder|file)$/i, "")
+      .trim();
     return remainder || null;
   };
 
