@@ -3,7 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, VolumeX } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CommandBar } from "@/components/CommandBar";
 import { QuickActions } from "@/components/QuickActions";
 import { OrbState, VoiceOrb } from "@/components/VoiceOrb";
@@ -15,6 +15,13 @@ type Message = {
   toolUsed?: string | null;
 };
 
+type HistoryRecord = {
+  timestamp: string;
+  prompt: string;
+  reply: string;
+  tool_used: string | null;
+};
+
 export default function Home() {
   const [command, setCommand] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
@@ -22,9 +29,31 @@ export default function Home() {
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const [activeTab, setActiveTab] = useState<"hud" | "history">("hud");
+  const [history, setHistory] = useState<HistoryRecord[]>([]);
   const listeningStopRef = useRef<(() => void) | null>(null);
   const voiceTranscriptRef = useRef("");
   const isListeningRef = useRef(false);
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    invoke<HistoryRecord[]>("get_task_history")
+      .then(setHistory)
+      .catch(() => undefined);
+  }, []);
+
+  const rememberTask = (prompt: string, reply: string, toolUsed: string | null) => {
+    const record: HistoryRecord = {
+      timestamp: new Date().toISOString(),
+      prompt,
+      reply,
+      tool_used: toolUsed,
+    };
+    setHistory((current) => [record, ...current].slice(0, 100));
+    if ("__TAURI_INTERNALS__" in window) {
+      void invoke("record_task", { prompt, reply, tool_used: toolUsed }).catch(() => undefined);
+    }
+  };
 
   const sendCommand = async (text: string) => {
     const clean = text.trim();
@@ -46,6 +75,7 @@ export default function Home() {
         ...current,
         { role: "assistant", text: reply, toolUsed: response.tool_used },
       ]);
+      rememberTask(clean, reply, response.tool_used);
       speak(
         reply,
         () => setOrbState("speaking"),
@@ -57,6 +87,7 @@ export default function Home() {
         ...current,
         { role: "assistant", text: `Veylo couldn't complete that request: ${detail}` },
       ]);
+      rememberTask(clean, `Veylo couldn't complete that request: ${detail}`, null);
       setOrbState("idle");
     } finally {
       setIsProcessing(false);
@@ -127,10 +158,50 @@ export default function Home() {
 
   return (
     <main className="flex min-h-screen w-full flex-col items-stretch bg-zinc-950 text-zinc-100">
-      <header className="flex h-16 items-center justify-center border-b border-white/5 px-6">
+      <header className="flex h-16 items-center justify-between border-b border-white/5 px-6">
         <h1 className="text-xs font-medium tracking-[0.32em] text-zinc-300">VEYLO AI</h1>
+        <nav className="flex gap-1 rounded-xl border border-white/10 bg-zinc-900/70 p-1">
+          {(["hud", "history"] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setActiveTab(tab)}
+              className={`rounded-lg px-3 py-1.5 text-xs capitalize ${
+                activeTab === tab ? "bg-zinc-100 text-zinc-950" : "text-zinc-400"
+              }`}
+            >
+              {tab}
+            </button>
+          ))}
+        </nav>
       </header>
 
+      {activeTab === "history" ? (
+        <section className="flex-1 overflow-y-auto px-6 py-8">
+          <div className="mx-auto w-full max-w-xl space-y-3">
+            <h2 className="text-sm font-medium text-zinc-300">Recent tasks</h2>
+            {history.length === 0 ? (
+              <p className="rounded-2xl border border-white/10 p-4 text-sm text-zinc-500">
+                No recorded tasks yet.
+              </p>
+            ) : (
+              history.map((record, index) => (
+                <article
+                  key={`${record.timestamp}-${index}`}
+                  className="rounded-2xl border border-white/10 bg-zinc-900/60 p-4"
+                >
+                  <div className="mb-2 flex items-center justify-between gap-3 text-[10px] uppercase tracking-wider text-zinc-600">
+                    <span>{record.tool_used ? `Tool: ${record.tool_used}` : "Chat"}</span>
+                    <time>{record.timestamp}</time>
+                  </div>
+                  <p className="text-sm text-zinc-200">{record.prompt}</p>
+                  <p className="mt-2 text-sm text-zinc-400">{record.reply}</p>
+                </article>
+              ))
+            )}
+          </div>
+        </section>
+      ) : (
       <section className="flex flex-1 flex-col items-center justify-center gap-5 overflow-visible px-6 py-8">
         <VoiceOrb state={orbState} />
 
@@ -178,6 +249,7 @@ export default function Home() {
           )}
         </AnimatePresence>
       </section>
+      )}
 
       <footer className="flex w-full flex-col items-center gap-3 px-4 pb-5">
         <QuickActions onAction={handleQuickAction} />
