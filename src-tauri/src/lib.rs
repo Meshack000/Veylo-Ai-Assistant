@@ -337,6 +337,76 @@ fn find_and_open_pc(query: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+fn run_system_action(action: String, confirmed: bool) -> Result<serde_json::Value, String> {
+  #[cfg(not(windows))]
+  {
+    let _ = (action, confirmed);
+    return Err("System actions are currently supported only on Windows".to_string());
+  }
+
+  #[cfg(windows)]
+  {
+    let action = action.trim().to_lowercase();
+    let system_root = std::env::var("SystemRoot")
+      .map(std::path::PathBuf::from)
+      .map_err(|_| "SystemRoot is unavailable".to_string())?;
+    let explorer = system_root.join("explorer.exe");
+
+    let run = |program: std::path::PathBuf, args: Vec<String>| -> Result<String, String> {
+      std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map_err(|error| format!("Could not start system action: {error}"))
+        .map(|_| "Done".to_string())
+    };
+
+    match action.as_str() {
+      "shutdown" | "restart" | "sleep" => {
+        if !confirmed {
+          return Err(format!("CONFIRMATION_REQUIRED:{action}"));
+        }
+        match action.as_str() {
+          "shutdown" => run(
+            system_root.join(r"System32\shutdown.exe"),
+            vec!["/s".to_string(), "/t".to_string(), "0".to_string()],
+          ),
+          "restart" => run(
+            system_root.join(r"System32\shutdown.exe"),
+            vec!["/r".to_string(), "/t".to_string(), "0".to_string()],
+          ),
+          "sleep" => run(
+            system_root.join(r"System32\rundll32.exe"),
+            vec!["powrprof.dll,SetSuspendState".to_string(), "0".to_string(), "1".to_string(), "0".to_string()],
+          ),
+          _ => unreachable!(),
+        }.map(|message| serde_json::json!({"reply": message}))
+      }
+      "dnd" => run(explorer, vec!["ms-settings:quiethours".to_string()])
+        .map(|message| serde_json::json!({"reply": message})),
+      "hotspot" => run(explorer, vec!["ms-settings:network-mobilehotspot".to_string()])
+        .map(|message| serde_json::json!({"reply": message})),
+      "wifi" => run(explorer, vec!["ms-settings:network-wifi".to_string()])
+        .map(|message| serde_json::json!({"reply": message})),
+      "wifi_scan" => {
+        let output = std::process::Command::new(system_root.join(r"System32\netsh.exe"))
+          .args(["wlan", "show", "networks", "mode=bssid"])
+          .output()
+          .map_err(|error| format!("Could not scan Wi-Fi networks: {error}"))?;
+        Ok(serde_json::json!({
+          "reply": "Wi-Fi scan complete",
+          "output": String::from_utf8_lossy(&output.stdout).to_string()
+        }))
+      }
+      "store_updates" => run(explorer, vec!["ms-windows-store://downloadsandupdates".to_string()])
+        .map(|message| serde_json::json!({"reply": message})),
+      "check_store_updates" => run(explorer, vec!["ms-windows-store://downloadsandupdates".to_string()])
+        .map(|message| serde_json::json!({"reply": message})),
+      _ => Err("Unknown system action".to_string()),
+    }
+  }
+}
+
+#[tauri::command]
 fn get_pc_time() -> Result<String, String> {
   Ok(chrono::Local::now().format("%A, %B %-d, %Y at %-I:%M:%S %p").to_string())
 }
@@ -963,6 +1033,7 @@ pub fn run() {
       create_desktop_folder,
       find_and_open_profile,
       find_and_open_pc,
+      run_system_action,
       get_task_history,
       record_task,
       delete_desktop_entry

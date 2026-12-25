@@ -79,6 +79,22 @@ export default function Home() {
     return remainder || null;
   };
 
+  const systemActionIntent = (prompt: string): string | null => {
+    const lower = prompt.toLowerCase();
+    if (lower.includes("shut down") || lower.includes("shutdown")) return "shutdown";
+    if (lower.includes("restart") || lower.includes("reboot")) return "restart";
+    if (lower.includes("sleep") || lower.includes("go to sleep")) return "sleep";
+    if (lower.includes("dnd") || lower.includes("do not disturb") || lower.includes("focus assist")) return "dnd";
+    if (lower.includes("hotspot")) return "hotspot";
+    if (lower.includes("wifi") && (lower.includes("scan") || lower.includes("network") || lower.includes("available"))) return "wifi_scan";
+    if (lower.includes("wifi") || lower.includes("wi-fi")) return "wifi";
+    if (
+      (lower.includes("update") || lower.includes("check")) &&
+      (lower.includes("store") || lower.includes("microsoft app"))
+    ) return "store_updates";
+    return null;
+  };
+
   const sendCommand = async (text: string) => {
     const clean = text.trim();
     if (!clean || isProcessing) return;
@@ -87,6 +103,44 @@ export default function Home() {
     setMessages((current) => [...current, { role: "user", text: clean }]);
     setIsProcessing(true);
     setOrbState("thinking");
+
+    const systemAction = systemActionIntent(clean);
+    if (systemAction) {
+      const needsConfirmation = ["shutdown", "restart", "sleep"].includes(systemAction);
+      if (needsConfirmation && !window.confirm(`Veylo wants to ${systemAction} this PC. Continue?`)) {
+        const reply = "Cancelled.";
+        setMessages((current) => [...current, { role: "assistant", text: reply, toolUsed: "run_system_action" }]);
+        rememberTask(clean, reply, "run_system_action");
+        setOrbState("idle");
+        setIsProcessing(false);
+        return;
+      }
+      try {
+        const result = await invoke<{ reply: string; output?: string }>("run_system_action", {
+          action: systemAction,
+          confirmed: !needsConfirmation || true,
+        });
+        const reply = systemAction === "wifi_scan"
+          ? (result.output?.trim() || "No Wi-Fi scan output was returned.")
+          : (result.reply || "Done.");
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: reply, toolUsed: "run_system_action" },
+        ]);
+        rememberTask(clean, reply, "run_system_action");
+        speak(reply, () => setOrbState("speaking"), () => setOrbState("idle"));
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: `System action failed: ${detail}`, toolUsed: "run_system_action" },
+        ]);
+        setOrbState("idle");
+      } finally {
+        setIsProcessing(false);
+      }
+      return;
+    }
 
     const deleteName = deleteDesktopIntent(clean);
     if (deleteName) {
