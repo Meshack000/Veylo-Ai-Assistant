@@ -26,3 +26,4 @@ tauri-plugin-log = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 dotenvy = "0.15"
 winreg = "0.55"
+chrono = "0.4"

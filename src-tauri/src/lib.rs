@@ -40,6 +40,33 @@ fn home_directory() -> Result<std::path::PathBuf, String> {
 }
 
 #[tauri::command]
+fn get_pc_time() -> Result<String, String> {
+  Ok(chrono::Local::now().format("%A, %B %-d, %Y at %-I:%M:%S %p").to_string())
+}
+
+#[tauri::command]
+fn create_desktop_folder(name: String) -> Result<String, String> {
+  let name = name.trim();
+  if name.is_empty()
+    || matches!(name, "." | "..")
+    || name.contains(['/', '\\'])
+    || name.len() >= 2 && name.as_bytes()[1] == b':'
+  {
+    return Err("Invalid folder name".to_string());
+  }
+
+  let desktop = std::env::var("USERPROFILE")
+    .ok()
+    .map(std::path::PathBuf::from)
+    .map(|home| home.join("Desktop"))
+    .ok_or_else(|| "Could not resolve Desktop directory".to_string())?;
+  let path = desktop.join(name);
+  std::fs::create_dir_all(&path)
+    .map_err(|error| format!("Could not create desktop folder: {error}"))?;
+  Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn get_pc_summary() -> Result<serde_json::Value, String> {
   let home = home_directory()?;
   let username = std::env::var("USERNAME")
@@ -289,13 +316,13 @@ fn open_app(app: String) -> Result<String, String> {
   }
 }
 
-#[tauri::command]
-async fn ask_veylo(prompt: String) -> Result<String, String> {
-  let prompt = prompt.trim();
-  if prompt.is_empty() {
-    return Err("Prompt cannot be empty".to_string());
-  }
+fn gemini_text(body: &serde_json::Value) -> Option<String> {
+  body.pointer("/candidates/0/content/parts/0/text")
+    .and_then(serde_json::Value::as_str)
+    .map(str::to_string)
+}
 
+async fn gemini_request(prompt: &str) -> Result<String, String> {
   let api_key = load_gemini_key()?;
   let model = gemini_model();
   let endpoint_path = format!("/v1beta/models/{model}:generateContent");
@@ -304,9 +331,7 @@ async fn ask_veylo(prompt: String) -> Result<String, String> {
     .post(endpoint)
     .header("x-goog-api-key", api_key)
     .json(&serde_json::json!({
-      "contents": [{
-        "parts": [{ "text": prompt }]
-      }]
+      "contents": [{ "parts": [{ "text": prompt }] }]
     }))
     .send()
     .await
@@ -317,21 +342,76 @@ async fn ask_veylo(prompt: String) -> Result<String, String> {
     .json::<serde_json::Value>()
     .await
     .map_err(|error| format!("Failed to read Gemini response: {error}"))?;
-
   if !status.is_success() {
-    let message = body
-      .pointer("/error/message")
+    let message = body.pointer("/error/message")
       .and_then(serde_json::Value::as_str)
       .unwrap_or("Gemini returned an error");
     return Err(format!(
       "Gemini error (model: {model}, endpoint: {endpoint_path}, status: {status}): {message}"
     ));
   }
+  gemini_text(&body).ok_or_else(|| "Gemini returned an unexpected response".to_string())
+}
 
-  body.pointer("/candidates/0/content/parts/0/text")
-    .and_then(serde_json::Value::as_str)
-    .map(str::to_string)
-    .ok_or_else(|| "Gemini returned an unexpected response".to_string())
+fn parse_json_object(text: &str) -> Option<serde_json::Value> {
+  let trimmed = text.trim();
+  let trimmed = trimmed.strip_prefix("```json").or_else(|| trimmed.strip_prefix("```")).unwrap_or(trimmed);
+  let trimmed = trimmed.strip_suffix("```").unwrap_or(trimmed).trim();
+  serde_json::from_str(trimmed).ok()
+}
+
+fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+  match tool {
+    "get_pc_time" => Ok(serde_json::json!(get_pc_time()?)),
+    "create_desktop_folder" => {
+      let name = args.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+      Ok(serde_json::json!(create_desktop_folder(name.to_string())?))
+    }
+    "get_pc_summary" => get_pc_summary(),
+    "list_folder_names" => {
+      let folder = args.get("folder").and_then(serde_json::Value::as_str).unwrap_or("downloads");
+      Ok(serde_json::json!(list_folder_names(folder.to_string())?))
+    }
+    "open_allowlisted_app" => {
+      let app = args.get("app").and_then(serde_json::Value::as_str).unwrap_or("");
+      Ok(serde_json::json!(open_allowlisted_app(app.to_string())?))
+    }
+    _ => Err(format!("Tool '{tool}' is not allowed")),
+  }
+}
+
+#[tauri::command]
+async fn ask_veylo(prompt: String) -> Result<serde_json::Value, String> {
+  let prompt = prompt.trim();
+  if prompt.is_empty() {
+    return Err("Prompt cannot be empty".to_string());
+  }
+
+  let tool_prompt = format!(
+    "You control Veylo and may use exactly these local tools: get_pc_time(args {{}}), create_desktop_folder(args {{name}}), get_pc_summary(args {{}}), list_folder_names(args {{folder}}), open_allowlisted_app(args {{app}}). If a tool is needed, respond ONLY with JSON {{\"tool\":\"tool_name\",\"args\":{{...}}}}. Otherwise respond ONLY with JSON {{\"reply\":\"...\"}}. Never claim an action occurred unless a tool was executed. User request: {prompt}"
+  );
+  let first = gemini_request(&tool_prompt).await?;
+  let parsed = parse_json_object(&first)
+    .ok_or_else(|| "Gemini did not return the required JSON tool format".to_string())?;
+
+  if let Some(reply) = parsed.get("reply").and_then(serde_json::Value::as_str) {
+    return Ok(serde_json::json!({"reply": reply, "tool_used": null, "result": null}));
+  }
+
+  let tool = parsed.get("tool").and_then(serde_json::Value::as_str)
+    .ok_or_else(|| "Gemini tool response has no tool name".to_string())?;
+  let args = parsed.get("args").cloned().unwrap_or(serde_json::json!({}));
+  let result = execute_local_tool(tool, &args)?;
+
+  let follow_up = format!(
+    "A local tool was executed successfully. Tool: {tool}. Arguments: {args}. Result: {result}. Return ONLY JSON {{\"reply\":\"concise spoken reply\"}}. User request: {prompt}"
+  );
+  let second = gemini_request(&follow_up).await?;
+  let reply = parse_json_object(&second)
+    .and_then(|value| value.get("reply").and_then(serde_json::Value::as_str).map(str::to_string))
+    .unwrap_or_else(|| "The local action completed.".to_string());
+
+  Ok(serde_json::json!({"reply": reply, "tool_used": tool, "result": result}))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -352,7 +432,9 @@ pub fn run() {
       get_pc_summary,
       list_folder_names,
       open_allowlisted_app,
-      open_app
+      open_app,
+      get_pc_time,
+      create_desktop_folder
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
