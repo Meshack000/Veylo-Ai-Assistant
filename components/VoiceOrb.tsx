@@ -27,14 +27,16 @@ export function VoiceOrb({ state }: { state: OrbState }) {
             scale:
               state === "idle"
                 ? [baseScale, baseScale + 0.04, baseScale]
-                : [baseScale, baseScale + (state === "speaking" ? 0.11 : 0.08), baseScale],
+                : state === "speaking"
+                  ? [baseScale, baseScale + 0.12, baseScale - 0.03, baseScale]
+                  : [baseScale, baseScale + (state === "listening" ? 0.14 : 0.08), baseScale],
             opacity:
               state === "thinking" || state === "speaking"
                 ? [0.28, 0.55, 0.28]
                 : [0.18, 0.32, 0.18],
           }}
           transition={{
-            duration: state === "listening" ? 1.4 : state === "thinking" ? 1.8 : state === "speaking" ? 0.75 : 4,
+            duration: state === "listening" ? 0.8 : state === "thinking" ? 1.8 : state === "speaking" ? 0.65 : 4,
             repeat: Infinity,
             ease: "easeInOut",
             delay: ring * 0.35,
@@ -43,8 +45,16 @@ export function VoiceOrb({ state }: { state: OrbState }) {
       ))}
       <motion.div
         className="relative h-24 w-24 shrink-0 rounded-full border border-white/20 bg-[radial-gradient(circle_at_35%_30%,rgba(255,255,255,0.16),rgba(24,24,27,0.92)_58%,rgba(9,9,11,1)_100%)] shadow-[0_0_30px_rgba(255,255,255,0.05)] backdrop-blur-md"
-        animate={{ scale: baseScale }}
-        transition={{ type: "spring", stiffness: 90, damping: 18 }}
+        animate={
+          state === "thinking"
+            ? { scale: [baseScale, baseScale + 0.06, baseScale], rotate: [0, 8, -8, 0] }
+            : { scale: baseScale }
+        }
+        transition={
+          state === "thinking"
+            ? { duration: 1.4, repeat: Infinity, ease: "easeInOut" }
+            : { type: "spring", stiffness: 90, damping: 18 }
+        }
       >
         <motion.div
           className="absolute inset-[22%] rounded-full bg-white/10"

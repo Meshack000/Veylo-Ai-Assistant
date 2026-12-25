@@ -41,6 +41,8 @@ export default function Home() {
   const [activeChatId, setActiveChatId] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [appProposal, setAppProposal] = useState<AppProposal | null>(null);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [interimTranscript, setInterimTranscript] = useState("");
   const listeningStopRef = useRef<(() => void) | null>(null);
   const voiceTranscriptRef = useRef("");
   const isListeningRef = useRef(false);
@@ -255,7 +257,12 @@ export default function Home() {
           { role: "assistant", text: reply, toolUsed: "run_system_action" },
         ]);
         rememberTask(clean, reply, "run_system_action");
-        speak(reply, () => setOrbState("speaking"), () => setOrbState("idle"));
+        if (voiceEnabled) {
+          speak(reply, {
+            onStart: () => setOrbState("speaking"),
+            onEnd: () => setOrbState("idle"),
+          });
+        }
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         setMessages((current) => [
@@ -304,7 +311,12 @@ export default function Home() {
           { role: "assistant", text: reply, toolUsed: "delete_desktop_entry" },
         ]);
         rememberTask(clean, reply, "delete_desktop_entry");
-        speak(reply, () => setOrbState("speaking"), () => setOrbState("idle"));
+        if (voiceEnabled) {
+          speak(reply, {
+            onStart: () => setOrbState("speaking"),
+            onEnd: () => setOrbState("idle"),
+          });
+        }
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         setMessages((current) => [
@@ -335,11 +347,12 @@ export default function Home() {
         { role: "assistant", text: reply, toolUsed: response.tool_used },
       ]);
       rememberTask(clean, reply, response.tool_used);
-      speak(
-        reply,
-        () => setOrbState("speaking"),
-        () => setOrbState("idle"),
-      );
+      if (voiceEnabled) {
+        speak(reply, {
+          onStart: () => setOrbState("speaking"),
+          onEnd: () => setOrbState("idle"),
+        });
+      }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       setMessages((current) => [
@@ -368,23 +381,29 @@ export default function Home() {
     setOrbState("listening");
     isListeningRef.current = true;
     setIsListening(true);
-    listeningStopRef.current = startListening(
-      (transcript) => {
+    listeningStopRef.current = startListening({
+      onInterim: (transcript) => {
+        setInterimTranscript(transcript);
+        setCommand([voiceTranscriptRef.current, transcript].filter(Boolean).join(" ").trim());
+      },
+      onFinal: (transcript) => {
         voiceTranscriptRef.current = [voiceTranscriptRef.current, transcript].filter(Boolean).join(" ").trim();
+        setInterimTranscript("");
         setCommand(voiceTranscriptRef.current);
       },
-      () => {
+      onEnd: () => {
         isListeningRef.current = false;
         setIsListening(false);
         if (voiceTranscriptRef.current.trim()) {
           const transcript = voiceTranscriptRef.current;
           voiceTranscriptRef.current = "";
+          setInterimTranscript("");
           void sendCommand(transcript);
         } else {
           setOrbState("idle");
         }
       },
-      (error) => {
+      onError: (error) => {
         isListeningRef.current = false;
         setIsListening(false);
         setOrbState("idle");
@@ -393,7 +412,7 @@ export default function Home() {
           { role: "assistant", text: `Microphone unavailable: ${error}` },
         ]);
       },
-    );
+    });
   };
 
   const muteSpeaking = () => {
@@ -610,6 +629,11 @@ export default function Home() {
               </div>
             )}
             <QuickActions onAction={handleQuickAction} />
+            {interimTranscript && (
+              <p className="max-w-xl truncate text-xs text-zinc-500" aria-live="polite">
+                Hearing: {interimTranscript}
+              </p>
+            )}
             {orbState === "speaking" && (
               <button
                 type="button"
@@ -620,6 +644,13 @@ export default function Home() {
                 Stop Speaking
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setVoiceEnabled((enabled) => !enabled)}
+              className="rounded-full border border-white/10 px-3 py-1.5 text-xs text-zinc-400"
+            >
+              Voice {voiceEnabled ? "on" : "off"}
+            </button>
             <div className="w-full">
               <CommandBar
                 value={command}
