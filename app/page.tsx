@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { CommandBar } from "@/components/CommandBar";
 import { QuickActions } from "@/components/QuickActions";
 import { OrbState, VoiceOrb } from "@/components/VoiceOrb";
-import { speak, startListening, stopSpeaking } from "@/lib/voice";
+import { isSpeechRecognitionSupported, speak, startListening, stopSpeaking } from "@/lib/voice";
 
 type Message = {
   role: "user" | "assistant";
@@ -46,6 +46,13 @@ export default function Home() {
   const listeningStopRef = useRef<(() => void) | null>(null);
   const voiceTranscriptRef = useRef("");
   const isListeningRef = useRef(false);
+  const wakeListeningRef = useRef(false);
+  const wakeStopRef = useRef<(() => void) | null>(null);
+  const waitingForCommandRef = useRef(false);
+  const sendCommandRef = useRef<(text: string) => Promise<void>>(async () => undefined);
+  const isProcessingRef = useRef(false);
+  const voiceEnabledRef = useRef(true);
+  const wakeCycleTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     try {
@@ -147,6 +154,9 @@ export default function Home() {
     const clean = text.trim();
     if (!clean || isProcessing) return;
 
+    isProcessingRef.current = true;
+    wakeListeningRef.current = false;
+    wakeStopRef.current?.();
     setCommand("");
     setMessages((current) => [...current, { role: "user", text: clean }]);
     setIsProcessing(true);
@@ -191,7 +201,10 @@ export default function Home() {
           }
           setOrbState("idle");
         } finally {
+          isProcessingRef.current = false;
           setIsProcessing(false);
+          wakeListeningRef.current = true;
+          wakeCycleTimerRef.current = window.setTimeout(startWakeListening, 500);
         }
         return;
       }
@@ -362,12 +375,105 @@ export default function Home() {
       rememberTask(clean, `Veylo couldn't complete that request: ${detail}`, null);
       setOrbState("idle");
     } finally {
+      isProcessingRef.current = false;
       setIsProcessing(false);
+      wakeListeningRef.current = true;
+      wakeCycleTimerRef.current = window.setTimeout(startWakeListening, 500);
     }
   };
+  sendCommandRef.current = sendCommand;
+  isProcessingRef.current = isProcessing;
+  voiceEnabledRef.current = voiceEnabled;
+
+  const startWakeListening = () => {
+    if (!isSpeechRecognitionSupported() || isProcessingRef.current || !wakeListeningRef.current) return;
+    wakeListeningRef.current = true;
+    setIsListening(true);
+    setOrbState("listening");
+
+    wakeStopRef.current = startListening({
+      continuous: true,
+      onInterim: (transcript) => {
+        setInterimTranscript(transcript);
+      },
+      onFinal: (transcript) => {
+        const spoken = transcript.trim();
+        const normalized = spoken.toLowerCase();
+        const wakeMatch = /\b(?:hey\s+)?(?:veylo|velo)\b/i.exec(normalized);
+
+        if (waitingForCommandRef.current) {
+          waitingForCommandRef.current = false;
+          setInterimTranscript("");
+          if (spoken) void sendCommandRef.current(spoken);
+          return;
+        }
+
+        if (wakeMatch) {
+          const remainder = spoken
+            .slice(wakeMatch.index + wakeMatch[0].length)
+            .replace(/^[,\s]+/, "")
+            .trim();
+          setInterimTranscript("");
+          if (remainder) {
+            void sendCommandRef.current(remainder);
+          } else {
+            waitingForCommandRef.current = true;
+            setInterimTranscript("Veylo — say your command");
+            if (voiceEnabledRef.current) {
+              speak("Yes?", {
+                onStart: () => setOrbState("speaking"),
+                onEnd: () => setOrbState("listening"),
+              });
+            }
+          }
+        }
+      },
+      onEnd: () => {
+        setIsListening(false);
+        if (wakeListeningRef.current && !isProcessingRef.current) {
+          wakeCycleTimerRef.current = window.setTimeout(startWakeListening, 350);
+        }
+      },
+      onError: (error) => {
+        setIsListening(false);
+        const permissionError =
+          error.toLowerCase().includes("permission") ||
+          error.toLowerCase().includes("denied") ||
+          error.toLowerCase().includes("not allowed");
+        if (permissionError) {
+          wakeListeningRef.current = false;
+          setMessages((current) => [
+            ...current,
+            { role: "assistant", text: `Hands-free microphone unavailable: ${error}` },
+          ]);
+          return;
+        }
+        wakeListeningRef.current = true;
+        wakeCycleTimerRef.current = window.setTimeout(startWakeListening, 1500);
+      },
+    });
+  };
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      wakeListeningRef.current = true;
+      startWakeListening();
+    }, 500);
+    return () => {
+      window.clearTimeout(timer);
+      if (wakeCycleTimerRef.current !== null) window.clearTimeout(wakeCycleTimerRef.current);
+      wakeListeningRef.current = false;
+      wakeStopRef.current?.();
+    };
+  }, []);
 
   const toggleMic = () => {
     if (isProcessing) return;
+    if (wakeListeningRef.current) {
+      wakeListeningRef.current = false;
+      wakeStopRef.current?.();
+      setIsListening(false);
+    }
     if (isListeningRef.current) {
       listeningStopRef.current?.();
       isListeningRef.current = false;

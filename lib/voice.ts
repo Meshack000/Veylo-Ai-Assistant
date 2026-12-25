@@ -32,6 +32,7 @@ type StartListeningOptions = {
   onFinal: (text: string) => void;
   onError: (error: string) => void;
   onEnd: () => void;
+  continuous?: boolean;
 };
 
 type SpeakOptions = {
@@ -58,7 +59,7 @@ export function startListening(options: StartListeningOptions): () => void {
   }
 
   const recognition = new Recognition();
-  recognition.continuous = false;
+  recognition.continuous = options.continuous ?? false;
   recognition.interimResults = true;
   recognition.lang = "en-US";
 

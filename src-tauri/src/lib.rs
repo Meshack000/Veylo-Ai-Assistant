@@ -1,3 +1,5 @@
+mod desktop_briefing;
+
 fn load_project_env() {
   for path in [".env.local", "frontend/.env.local", "../.env.local"] {
     if std::path::Path::new(path).is_file() {
@@ -148,80 +150,7 @@ fn search_score(name: &str, query: &str) -> Option<i32> {
 
 #[cfg(windows)]
 fn find_and_open_profile_entry(query: String) -> Result<serde_json::Value, String> {
-  use std::os::windows::fs::MetadataExt;
-
-  let query = query.trim();
-  if query.is_empty() || query.contains(['/', '\\']) || query.contains("..") {
-    return Err("Search query must be a name, not a path".to_string());
-  }
-
-  let profile = home_directory()?;
-  let mut pending = vec![profile.clone()];
-  let mut matches: Vec<(i32, std::path::PathBuf)> = Vec::new();
-  let mut directories = 0usize;
-
-  while let Some(directory) = pending.pop() {
-    if directories >= 5000 {
-      break;
-    }
-    directories += 1;
-    let entries = match std::fs::read_dir(&directory) {
-      Ok(entries) => entries,
-      Err(_) => continue,
-    };
-    for entry in entries.flatten() {
-      let path = entry.path();
-      let symlink = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-          if metadata.file_attributes() & 0x400 != 0 {
-            continue;
-          }
-          metadata
-        }
-        Err(_) => continue,
-      };
-      let name = entry.file_name().to_string_lossy().to_string();
-      if let Some(score) = search_score(&name, query) {
-        matches.push((score, path.clone()));
-        if matches.len() >= 200 {
-          matches.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-          matches.truncate(200);
-        }
-      }
-      if symlink.is_dir() {
-        pending.push(path);
-      }
-    }
-  }
-
-  matches.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-  let target = matches
-    .first()
-    .map(|(_, path)| path.clone())
-    .ok_or_else(|| format!("No Desktop or user-profile entry matched '{query}'"))?;
-
-  if !target.starts_with(&profile) {
-    return Err("Matched path escaped the user profile".to_string());
-  }
-
-  let extension = target.extension().and_then(|value| value.to_str()).unwrap_or("").to_lowercase();
-  if extension == "exe" {
-    std::process::Command::new(&target)
-      .spawn()
-      .map_err(|error| format!("Could not launch matched executable: {error}"))?;
-  } else {
-    let explorer = system_root_path("explorer.exe")?;
-    std::process::Command::new(explorer)
-      .arg(&target)
-      .spawn()
-      .map_err(|error| format!("Could not open matched entry: {error}"))?;
-  }
-
-  Ok(serde_json::json!({
-    "query": query,
-    "matched": target,
-    "candidate_count": matches.len()
-  }))
+  desktop_briefing::open_library_match(query)
 }
 
 #[cfg(not(windows))]
@@ -236,93 +165,8 @@ fn find_and_open_profile(query: String) -> Result<serde_json::Value, String> {
 }
 
 #[cfg(windows)]
-fn fixed_drive_roots() -> Vec<std::path::PathBuf> {
-  ('A'..='Z')
-    .filter_map(|letter| {
-      let root = std::path::PathBuf::from(format!("{letter}:\\"));
-      root.is_dir().then_some(root)
-    })
-    .collect()
-}
-
-#[cfg(windows)]
 fn find_and_open_pc_entry(query: String) -> Result<serde_json::Value, String> {
-  use std::os::windows::fs::MetadataExt;
-
-  let query = query.trim();
-  if query.is_empty() || query.contains(['/', '\\']) || query.contains("..") {
-    return Err("Search query must be a name, not a path".to_string());
-  }
-
-  let roots = fixed_drive_roots();
-  if roots.is_empty() {
-    return Err("No accessible Windows drives were found".to_string());
-  }
-
-  let mut pending: Vec<(std::path::PathBuf, usize)> =
-    roots.iter().cloned().map(|root| (root, 0)).collect();
-  let mut matches: Vec<(i32, std::path::PathBuf)> = Vec::new();
-  let mut directories = 0usize;
-
-  while let Some((directory, depth)) = pending.pop() {
-    if directories >= 50_000 || depth > 24 {
-      continue;
-    }
-    directories += 1;
-    let entries = match std::fs::read_dir(&directory) {
-      Ok(entries) => entries,
-      Err(_) => continue,
-    };
-    for entry in entries.flatten() {
-      let path = entry.path();
-      let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-          if metadata.file_attributes() & 0x400 != 0 {
-            continue;
-          }
-          metadata
-        }
-        Err(_) => continue,
-      };
-      let name = entry.file_name().to_string_lossy().to_string();
-      if let Some(score) = search_score(&name, query) {
-        matches.push((score, path.clone()));
-        if matches.len() >= 500 {
-          matches.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-          matches.truncate(500);
-        }
-      }
-      if metadata.is_dir() && depth < 24 {
-        pending.push((path, depth + 1));
-      }
-    }
-  }
-
-  matches.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-  let target = matches
-    .first()
-    .map(|(_, path)| path.clone())
-    .ok_or_else(|| format!("No accessible PC entry matched '{query}'"))?;
-  let extension = target.extension().and_then(|value| value.to_str()).unwrap_or("").to_lowercase();
-  if extension == "exe" {
-    std::process::Command::new(&target)
-      .spawn()
-      .map_err(|error| format!("Could not launch matched executable: {error}"))?;
-  } else {
-    let explorer = system_root_path("explorer.exe")?;
-    std::process::Command::new(explorer)
-      .arg(&target)
-      .spawn()
-      .map_err(|error| format!("Could not open matched entry: {error}"))?;
-  }
-
-  Ok(serde_json::json!({
-    "query": query,
-    "matched": target,
-    "candidate_count": matches.len(),
-    "directories_searched": directories,
-    "drives_searched": roots
-  }))
+  desktop_briefing::open_library_match(query)
 }
 
 #[cfg(not(windows))]
@@ -408,7 +252,7 @@ fn run_system_action(action: String, confirmed: bool) -> Result<serde_json::Valu
 
 #[tauri::command]
 fn get_pc_time() -> Result<String, String> {
-  Ok(chrono::Local::now().format("%A, %B %-d, %Y at %-I:%M:%S %p").to_string())
+  Ok(desktop_briefing::clock_text())
 }
 
 #[tauri::command]
