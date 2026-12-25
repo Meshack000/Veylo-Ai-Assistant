@@ -109,16 +109,183 @@ fn open_allowlisted_app(app: String) -> Result<String, String> {
   #[cfg(windows)]
   {
     let executable = match app.trim().to_lowercase().as_str() {
-      "chrome" => "chrome.exe",
-      "explorer" => "explorer.exe",
-      "notepad" => "notepad.exe",
-      "calculator" => "calc.exe",
+      "chrome" => {
+        let candidates = [
+          std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|root| std::path::PathBuf::from(root).join(r"Google\Chrome\Application\chrome.exe")),
+          std::env::var("ProgramFiles")
+            .ok()
+            .map(|root| std::path::PathBuf::from(root).join(r"Google\Chrome\Application\chrome.exe")),
+          std::env::var("ProgramFiles(x86)")
+            .ok()
+            .map(|root| std::path::PathBuf::from(root).join(r"Google\Chrome\Application\chrome.exe")),
+        ];
+        candidates
+          .into_iter()
+          .flatten()
+          .find(|path| path.is_file())
+          .ok_or_else(|| "Chrome was not found in its standard Windows locations".to_string())?
+      }
+      "explorer" => system_root_path("explorer.exe")?,
+      "notepad" => system_root_path(r"System32\notepad.exe")?,
+      "calculator" => system_root_path(r"System32\calc.exe")?,
       _ => return Err("App must be chrome, explorer, notepad, or calculator".to_string()),
     };
     std::process::Command::new(executable)
       .spawn()
-      .map_err(|error| format!("Could not launch {executable}: {error}"))?;
-    Ok(format!("Opened {executable}"))
+      .map_err(|error| format!("Could not launch app: {error}"))?;
+    Ok(format!("Opened {}", app.trim().to_lowercase()))
+  }
+}
+
+#[cfg(windows)]
+fn system_root_path(relative: &str) -> Result<std::path::PathBuf, String> {
+  let root = std::env::var("SystemRoot").map_err(|_| "SystemRoot is unavailable".to_string())?;
+  let path = std::path::PathBuf::from(root).join(relative);
+  if path.is_file() {
+    Ok(path)
+  } else {
+    Err(format!("Could not find {} in SystemRoot", relative))
+  }
+}
+
+#[cfg(windows)]
+fn normalize_app_name(name: &str) -> String {
+  name.trim()
+    .to_lowercase()
+    .replace(".exe", "")
+    .replace(['-', '_'], " ")
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+#[cfg(windows)]
+fn app_matches(candidate: &str, query: &str) -> bool {
+  let candidate = normalize_app_name(candidate);
+  let query = normalize_app_name(query);
+  candidate == query || candidate.starts_with(&query) || candidate.contains(&query)
+}
+
+#[cfg(windows)]
+fn shortcut_directories() -> Vec<std::path::PathBuf> {
+  let mut directories = Vec::new();
+  if let Ok(appdata) = std::env::var("APPDATA") {
+    directories.push(std::path::PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu"));
+  }
+  if let Ok(programdata) = std::env::var("ProgramData") {
+    directories.push(std::path::PathBuf::from(programdata).join(r"Microsoft\Windows\Start Menu"));
+  }
+  if let Ok(profile) = std::env::var("USERPROFILE") {
+    let profile = std::path::PathBuf::from(profile);
+    directories.push(profile.join("Desktop"));
+  }
+  if let Ok(public) = std::env::var("PUBLIC") {
+    directories.push(std::path::PathBuf::from(public).join("Desktop"));
+  }
+  directories
+}
+
+#[cfg(windows)]
+fn find_shortcut(query: &str) -> Option<std::path::PathBuf> {
+  for root in shortcut_directories() {
+    let mut pending = vec![root];
+    let mut visited = 0;
+    while let Some(directory) = pending.pop() {
+      let Ok(entries) = std::fs::read_dir(directory) else {
+        continue;
+      };
+      for entry in entries.flatten() {
+        if visited >= 3000 {
+          return None;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+          pending.push(path);
+        } else if matches!(
+          path.extension().and_then(|value| value.to_str()).map(str::to_lowercase).as_deref(),
+          Some("lnk") | Some("url")
+        ) {
+          visited += 1;
+          let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("");
+          if app_matches(stem, query) {
+            return Some(path);
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+#[cfg(windows)]
+fn registered_app_path(query: &str) -> Option<std::path::PathBuf> {
+  use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+  use winreg::HKEY;
+
+  let roots: [HKEY; 2] = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE];
+  for root in roots {
+    let Ok(key) = winreg::RegKey::predef(root)
+      .open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths")
+    else {
+      continue;
+    };
+    for name in key.enum_keys().flatten() {
+      let Ok(subkey) = key.open_subkey(&name) else {
+        continue;
+      };
+      let command: String = subkey.get_value("").unwrap_or_default();
+      if app_matches(&name, query) {
+        let executable = command.trim().trim_matches('"');
+        let executable = executable
+          .to_lowercase()
+          .find(".exe")
+          .map(|end| &executable[..end + 4])
+          .unwrap_or(executable)
+          .trim_start_matches('"');
+        let path = std::path::PathBuf::from(executable);
+        if path.is_file() {
+          return Some(path);
+        }
+      }
+    }
+  }
+  None
+}
+
+#[tauri::command]
+fn open_app(app: String) -> Result<String, String> {
+  #[cfg(not(windows))]
+  {
+    let _ = app;
+    return Err("App launching is currently supported only on Windows".to_string());
+  }
+
+  #[cfg(windows)]
+  {
+    let query = app.trim();
+    if query.is_empty() || query.contains(['\\', '/']) || query.contains("..") {
+      return Err("App name must be provided without a path".to_string());
+    }
+
+    if let Some(shortcut) = find_shortcut(query) {
+      let shell = system_root_path("explorer.exe")?;
+      std::process::Command::new(shell)
+        .arg(shortcut)
+        .spawn()
+        .map_err(|error| format!("Could not open app shortcut: {error}"))?;
+      return Ok(format!("Opened {}", query));
+    }
+
+    if let Some(executable) = registered_app_path(query) {
+      std::process::Command::new(executable)
+        .spawn()
+        .map_err(|error| format!("Could not launch registered app: {error}"))?;
+      return Ok(format!("Opened {}", query));
+    }
+
+    Err(format!("No registered app or Start Menu shortcut matched '{query}'"))
   }
 }
 
@@ -184,7 +351,8 @@ pub fn run() {
       ask_veylo,
       get_pc_summary,
       list_folder_names,
-      open_allowlisted_app
+      open_allowlisted_app,
+      open_app
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
