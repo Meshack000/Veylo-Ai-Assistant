@@ -1214,12 +1214,30 @@ fn local_tool_reply(tool: &str, result: &serde_json::Value) -> String {
     "get_pc_time" => result.as_str()
       .map(|time| format!("The local time is {time}."))
       .unwrap_or_else(|| "I got the local time.".to_string()),
+    "get_pc_summary" => {
+      let os = result.get("os").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+      let arch = result.get("arch").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+      let hostname = result.get("hostname").and_then(|v| v.as_str()).unwrap_or("unknown");
+      let username = result.get("username").and_then(|v| v.as_str()).unwrap_or("unknown");
+      format!("This is a {os} {arch} PC named {hostname}, running as {username}.")
+    }
+    "list_folder_names" => result.as_array()
+      .map(|names| {
+        let names: Vec<&str> = names.iter().filter_map(serde_json::Value::as_str).collect();
+        if names.is_empty() {
+          "That folder is empty.".to_string()
+        } else {
+          format!("I found {} entries: {}.", names.len(), names.join(", "))
+        }
+      })
+      .unwrap_or_else(|| "I could not read that folder.".to_string()),
+    "lock_pc" => "Locking the PC.".to_string(),
     "create_desktop_folder" => "Done — folder created.".to_string(),
     "open_app" | "open_allowlisted_app" => "Done.".to_string(),
     "set_volume" => "Done.".to_string(),
     "set_brightness" => "Done.".to_string(),
     "find_and_open_profile" | "find_and_open_pc" => "Done.".to_string(),
-    _ => "Done.".to_string(),
+    _ => "The action completed.".to_string(),
   }
 }
 
@@ -1244,7 +1262,7 @@ async fn ask_veylo(prompt: String, context: Option<String>) -> Result<serde_json
   }
 
   let tool_prompt = format!(
-    "{context_prefix}You control Veylo and may use exactly these local tools: lock_pc(args {{}}), get_pc_time(args {{}}), set_volume(args {{action:\"up\"|\"down\"|\"mute\"|\"0..100\"}}), set_brightness(args {{action:\"up\"|\"down\"|\"0..100\"}}), create_desktop_folder(args {{name, parent?}}), get_pc_summary(args {{}}), list_folder_names(args {{folder}}), open_allowlisted_app(args {{app}}), open_app(args {{app}}), find_and_open_profile(args {{query}}), find_and_open_pc(args {{query}}). For create_desktop_folder, use args {{\"name\":\"mpiani\",\"parent\":\"oal\"}} when creating mpiani inside Desktop/oal. Use a one-component parent name only; never pass a path or drive prefix. The user may have typos or wrong letter case. Infer likely intent; brightness, rightness, brighness, righness mean screen brightness, not volume. Use lock_pc for lock/screen lock requests. Use set_volume for volume up/down/mute or exact percentages. Use set_brightness for screen brightness up/down or exact percentages. Use find_and_open_pc for requests to find/open anything across the whole accessible PC, including hidden filesystem entries; use find_and_open_profile for Desktop or user-profile-only requests. Use open_app for registered apps or Start Menu names. If a tool is needed, respond ONLY with JSON {{\"tool\":\"tool_name\",\"args\":{{...}}}}. Otherwise respond ONLY with JSON {{\"reply\":\"...\"}}. Never claim an action occurred unless a tool was executed. User request: {prompt}"
+    "{context_prefix}You are Veylo. Reply normally and conversationally when the user asks a question or chats. Use a tool only when the request clearly requires current local PC information or a PC action. Available tools: lock_pc(args {{}}), get_pc_time(args {{}}), set_volume(args {{action:\"up\"|\"down\"|\"mute\"|\"0..100\"}}), set_brightness(args {{action:\"up\"|\"down\"|\"0..100\"}}), create_desktop_folder(args {{name, parent?}}), get_pc_summary(args {{}}), list_folder_names(args {{folder}}), open_allowlisted_app(args {{app}}), open_app(args {{app}}), find_and_open_profile(args {{query}}), find_and_open_pc(args {{query}}). If a tool is needed, respond ONLY with JSON {{\"tool\":\"tool_name\",\"args\":{{...}}}}. Otherwise respond ONLY with JSON {{\"reply\":\"...\"}}. Never choose get_pc_summary for ordinary conversation or when the user is not asking about this PC. Never claim an action occurred unless a tool was executed. User request: {prompt}"
   );
   let first = gemini_request(&tool_prompt).await?;
   let parsed = parse_json_object(&first)
