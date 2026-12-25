@@ -342,6 +342,33 @@ fn get_pc_time() -> Result<String, String> {
 }
 
 #[tauri::command]
+fn set_volume(action: String) -> Result<String, String> {
+  #[cfg(not(windows))]
+  {
+    let _ = action;
+    return Err("Volume control is currently supported only on Windows".to_string());
+  }
+
+  #[cfg(windows)]
+  {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+      keybd_event, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP, KEYEVENTF_KEYUP,
+    };
+    let key = match action.to_lowercase().as_str() {
+      "up" => VK_VOLUME_UP,
+      "down" => VK_VOLUME_DOWN,
+      "mute" => VK_VOLUME_MUTE,
+      _ => return Err("Volume action must be up, down, or mute".to_string()),
+    };
+    unsafe {
+      keybd_event(key as u8, 0, 0, 0);
+      keybd_event(key as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+    Ok(format!("Volume {action}"))
+  }
+}
+
+#[tauri::command]
 fn create_desktop_folder(name: String, parent: Option<String>) -> Result<String, String> {
   let name = name.trim();
   if name.is_empty()
@@ -732,6 +759,10 @@ fn parse_json_object(text: &str) -> Option<serde_json::Value> {
 fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
   match tool {
     "get_pc_time" => Ok(serde_json::json!(get_pc_time()?)),
+    "set_volume" => {
+      let action = args.get("action").and_then(serde_json::Value::as_str).unwrap_or("");
+      Ok(serde_json::json!(set_volume(action.to_string())?))
+    }
     "create_desktop_folder" => {
       let raw_name = args.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
       let parent_arg = args.get("parent").and_then(serde_json::Value::as_str);
@@ -787,6 +818,18 @@ fn find_case_insensitive(text: &str, needle: &str) -> Option<usize> {
 
 fn fast_local_intent(prompt: &str) -> Option<(&'static str, serde_json::Value)> {
   let lower = prompt.to_lowercase();
+  if lower.contains("volume") || lower.contains("speaker") {
+    let action = if lower.contains("mute") && !lower.contains("unmute") {
+      "mute"
+    } else if lower.contains("down") || lower.contains("lower") || lower.contains("decrease") {
+      "down"
+    } else if lower.contains("up") || lower.contains("raise") || lower.contains("increase") {
+      "up"
+    } else {
+      return None;
+    };
+    return Some(("set_volume", serde_json::json!({"action": action})));
+  }
   if lower.contains("what time") || lower.contains("current time") || lower.contains("what is the time") {
     return Some(("get_pc_time", serde_json::json!({})));
   }
@@ -852,6 +895,7 @@ fn local_tool_reply(tool: &str, result: &serde_json::Value) -> String {
       .unwrap_or_else(|| "I got the local time.".to_string()),
     "create_desktop_folder" => "Done — folder created.".to_string(),
     "open_app" | "open_allowlisted_app" => "Done.".to_string(),
+    "set_volume" => "Done.".to_string(),
     "find_and_open_profile" | "find_and_open_pc" => "Done.".to_string(),
     _ => "Done.".to_string(),
   }
@@ -915,6 +959,7 @@ pub fn run() {
       open_allowlisted_app,
       open_app,
       get_pc_time,
+      set_volume,
       create_desktop_folder,
       find_and_open_profile,
       find_and_open_pc,

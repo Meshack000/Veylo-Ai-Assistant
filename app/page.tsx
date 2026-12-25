@@ -1,7 +1,7 @@
 "use client";
 
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, VolumeX } from "lucide-react";
+import { Menu, MessageSquarePlus, VolumeX } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
 import { CommandBar } from "@/components/CommandBar";
@@ -28,9 +28,8 @@ export default function Home() {
   const [orbState, setOrbState] = useState<OrbState>("idle");
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [transcriptOpen, setTranscriptOpen] = useState(true);
-  const [activeTab, setActiveTab] = useState<"hud" | "history">("hud");
   const [history, setHistory] = useState<HistoryRecord[]>([]);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const listeningStopRef = useRef<(() => void) | null>(null);
   const voiceTranscriptRef = useRef("");
   const isListeningRef = useRef(false);
@@ -88,7 +87,6 @@ export default function Home() {
     setMessages((current) => [...current, { role: "user", text: clean }]);
     setIsProcessing(true);
     setOrbState("thinking");
-    setTranscriptOpen(true);
 
     const deleteName = deleteDesktopIntent(clean);
     if (deleteName) {
@@ -230,124 +228,158 @@ export default function Home() {
     await sendCommand(prompt);
   };
 
+  const startNewChat = () => {
+    setMessages([]);
+    setCommand("");
+    setOrbState("idle");
+  };
+
+  const openHistoryRecord = (record: HistoryRecord) => {
+    setMessages([
+      { role: "user", text: record.prompt },
+      { role: "assistant", text: record.reply, toolUsed: record.tool_used },
+    ]);
+  };
+
   return (
-    <main className="flex min-h-screen w-full flex-col items-stretch bg-zinc-950 text-zinc-100">
-      <header className="flex h-16 items-center justify-between border-b border-white/5 px-6">
-        <h1 className="text-xs font-medium tracking-[0.32em] text-zinc-300">VEYLO AI</h1>
-        <nav className="flex gap-1 rounded-xl border border-white/10 bg-zinc-900/70 p-1">
-          {(["hud", "history"] as const).map((tab) => (
+    <main className="flex min-h-screen bg-zinc-950 text-zinc-100">
+      <AnimatePresence initial={false}>
+        {sidebarOpen && (
+          <motion.aside
+            initial={{ opacity: 0, x: -24 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: -24 }}
+            transition={{ duration: 0.18, ease: "easeOut" }}
+            className="flex w-72 shrink-0 flex-col border-r border-white/5 bg-zinc-900/60 p-3"
+          >
             <button
-              key={tab}
               type="button"
-              onClick={() => setActiveTab(tab)}
-              className={`rounded-lg px-3 py-1.5 text-xs capitalize ${
-                activeTab === tab ? "bg-zinc-100 text-zinc-950" : "text-zinc-400"
-              }`}
+              onClick={startNewChat}
+              className="flex items-center gap-2 rounded-xl border border-white/10 px-3 py-3 text-sm text-zinc-200 transition-colors hover:bg-white/5"
             >
-              {tab}
+              <MessageSquarePlus size={17} />
+              New chat
             </button>
-          ))}
-        </nav>
-      </header>
-
-      {activeTab === "history" ? (
-        <section className="flex-1 overflow-y-auto px-6 py-8">
-          <div className="mx-auto w-full max-w-xl space-y-3">
-            <h2 className="text-sm font-medium text-zinc-300">Recent tasks</h2>
-            {history.length === 0 ? (
-              <p className="rounded-2xl border border-white/10 p-4 text-sm text-zinc-500">
-                No recorded tasks yet.
+            <div className="mt-5 flex-1 overflow-y-auto">
+              <p className="mb-2 px-2 text-[10px] font-medium uppercase tracking-[0.18em] text-zinc-600">
+                Recent
               </p>
-            ) : (
-              history.map((record, index) => (
-                <article
-                  key={`${record.timestamp}-${index}`}
-                  className="rounded-2xl border border-white/10 bg-zinc-900/60 p-4"
-                >
-                  <div className="mb-2 flex items-center justify-between gap-3 text-[10px] uppercase tracking-wider text-zinc-600">
-                    <span>{record.tool_used ? `Tool: ${record.tool_used}` : "Chat"}</span>
-                    <time>{record.timestamp}</time>
-                  </div>
-                  <p className="text-sm text-zinc-200">{record.prompt}</p>
-                  <p className="mt-2 text-sm text-zinc-400">{record.reply}</p>
-                </article>
-              ))
-            )}
-          </div>
-        </section>
-      ) : (
-      <section className="flex flex-1 flex-col items-center justify-center gap-5 overflow-visible px-6 py-8">
-        <VoiceOrb state={orbState} />
-
-        <AnimatePresence>
-          {messages.length > 0 && (
-            <motion.div
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 8 }}
-              className="w-full max-w-xl overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/50 backdrop-blur-md"
-            >
-              <button
-                type="button"
-                onClick={() => setTranscriptOpen((open) => !open)}
-                className="flex w-full items-center justify-between px-4 py-3 text-left text-xs text-zinc-400"
-                aria-expanded={transcriptOpen}
-              >
-                Transcript
-                <ChevronDown
-                  size={15}
-                  className={`transition-transform ${transcriptOpen ? "rotate-180" : ""}`}
-                />
-              </button>
-              {transcriptOpen && (
-                <div className="max-h-40 space-y-2 overflow-y-auto border-t border-white/5 px-4 py-3">
-                  {messages.map((message, index) => (
-                    <p
-                      key={`${message.role}-${index}`}
-                      className={`text-sm ${message.role === "user" ? "text-zinc-100" : "text-zinc-400"}`}
-                    >
-                      <span className="mr-2 text-[10px] uppercase tracking-wider text-zinc-600">
-                        {message.role === "user" ? "You" : "Veylo"}
-                      </span>
-                      {message.role === "assistant" && message.toolUsed && (
-                        <span className="mr-2 rounded-full border border-white/10 px-2 py-0.5 text-[9px] uppercase text-zinc-500">
-                          tool: {message.toolUsed}
-                        </span>
-                      )}
-                      {message.text}
-                    </p>
-                  ))}
-                </div>
+              {history.length === 0 ? (
+                <p className="px-2 py-3 text-sm text-zinc-600">No history yet</p>
+              ) : (
+                history.map((record, index) => (
+                  <button
+                    key={`${record.timestamp}-${index}`}
+                    type="button"
+                    onClick={() => openHistoryRecord(record)}
+                    className="mb-1 w-full truncate rounded-lg px-3 py-2 text-left text-sm text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100"
+                  >
+                    {record.prompt}
+                  </button>
+                ))
               )}
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </section>
-      )}
+            </div>
+          </motion.aside>
+        )}
+      </AnimatePresence>
 
-      <footer className="flex w-full flex-col items-center gap-3 px-4 pb-5">
-        <QuickActions onAction={handleQuickAction} />
-        {orbState === "speaking" && (
+      <section className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-14 shrink-0 items-center gap-3 border-b border-white/5 px-4">
           <button
             type="button"
-            onClick={muteSpeaking}
-            className="flex items-center gap-2 rounded-full border border-white/10 bg-zinc-900/80 px-3 py-2 text-xs text-zinc-300"
+            onClick={() => setSidebarOpen((open) => !open)}
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/5"
+            aria-label="Toggle sidebar"
           >
-            <VolumeX size={14} />
-            Stop Speaking
+            <Menu size={18} />
           </button>
-        )}
-        <div className="w-full">
-          <CommandBar
-            value={command}
-            onChange={setCommand}
-            onSubmit={() => sendCommand(command)}
-            isListening={isListening}
-            onToggleMic={toggleMic}
-            disabled={isProcessing}
-          />
+          <h1 className="text-sm font-medium text-zinc-300">Veylo</h1>
+        </header>
+
+        <div className="flex min-h-0 flex-1 flex-col">
+          {messages.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center px-6 pb-8">
+              <VoiceOrb state={orbState} />
+              <h2 className="mt-3 text-xl font-medium text-zinc-200">What can I do for you?</h2>
+            </div>
+          ) : (
+            <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-5 py-8">
+              {messages.map((message, index) => (
+                <motion.div
+                  key={`${message.role}-${index}`}
+                  initial={{ opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.16, ease: "easeOut" }}
+                  className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}
+                >
+                  <div
+                    className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-6 ${
+                      message.role === "user"
+                        ? "bg-zinc-800 text-zinc-100"
+                        : "border border-white/5 bg-zinc-900/50 text-zinc-300"
+                    }`}
+                  >
+                    {message.role === "assistant" && message.toolUsed && (
+                      <span className="mb-2 block text-[9px] uppercase tracking-wider text-zinc-600">
+                        Tool: {message.toolUsed}
+                      </span>
+                    )}
+                    {message.text}
+                  </div>
+                </motion.div>
+              ))}
+              {isProcessing && (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  className="flex justify-start"
+                  aria-label="Veylo is responding"
+                >
+                  <div className="flex gap-1 rounded-2xl border border-white/5 bg-zinc-900/50 px-4 py-3">
+                    {[0, 1, 2].map((dot) => (
+                      <motion.span
+                        key={dot}
+                        className="h-1.5 w-1.5 rounded-full bg-zinc-500"
+                        animate={{ y: [0, -3, 0], opacity: [0.45, 1, 0.45] }}
+                        transition={{
+                          duration: 0.7,
+                          repeat: Infinity,
+                          delay: dot * 0.12,
+                          ease: "easeInOut",
+                        }}
+                      />
+                    ))}
+                  </div>
+                </motion.div>
+              )}
+            </div>
+          )}
+
+          <footer className="flex shrink-0 flex-col items-center gap-3 px-4 pb-5">
+            <QuickActions onAction={handleQuickAction} />
+            {orbState === "speaking" && (
+              <button
+                type="button"
+                onClick={muteSpeaking}
+                className="flex items-center gap-2 rounded-full border border-white/10 bg-zinc-900/80 px-3 py-2 text-xs text-zinc-300"
+              >
+                <VolumeX size={14} />
+                Stop Speaking
+              </button>
+            )}
+            <div className="w-full">
+              <CommandBar
+                value={command}
+                onChange={setCommand}
+                onSubmit={() => sendCommand(command)}
+                isListening={isListening}
+                onToggleMic={toggleMic}
+                disabled={isProcessing}
+              />
+            </div>
+          </footer>
         </div>
-      </footer>
+      </section>
     </main>
   );
 }
