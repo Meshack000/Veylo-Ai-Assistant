@@ -21,8 +21,6 @@ export default function Home() {
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [transcriptOpen, setTranscriptOpen] = useState(true);
-  const [shellCommand, setShellCommand] = useState("");
-  const [shellOutput, setShellOutput] = useState("");
   const listeningStopRef = useRef<(() => void) | null>(null);
   const voiceTranscriptRef = useRef("");
   const isListeningRef = useRef(false);
@@ -36,6 +34,47 @@ export default function Home() {
     setIsProcessing(true);
     setOrbState("thinking");
     setTranscriptOpen(true);
+
+    const lower = clean.toLowerCase();
+    const pcIntent =
+      lower.includes("pc summary") ||
+      lower.includes("system info") ||
+      lower.includes("computer info") ||
+      lower.includes("what pc") ||
+      lower.includes("what computer");
+    const folderIntent =
+      lower.includes("downloads") &&
+      (lower.includes("list") || lower.includes("show") || lower.includes("what"));
+    const openChromeIntent =
+      lower.includes("open chrome") ||
+      (lower.includes("open") && lower.includes("chrome"));
+
+    if (pcIntent || folderIntent || openChromeIntent) {
+      try {
+        let reply: string;
+        if (pcIntent) {
+          const summary = await invoke<Record<string, unknown>>("get_pc_summary");
+          reply = `OS: ${String(summary.os ?? "unknown")}; architecture: ${String(summary.arch ?? "unknown")}; hostname: ${String(summary.hostname ?? "unknown")}; username: ${String(summary.username ?? "unknown")}; home: ${String(summary.home ?? "unknown")}.`;
+        } else if (folderIntent) {
+          const names = await invoke<string[]>("list_folder_names", { folder: "downloads" });
+          reply = names.length ? `Downloads entries: ${names.join(", ")}` : "Downloads is empty.";
+        } else {
+          reply = await invoke<string>("open_allowlisted_app", { app: "chrome" });
+        }
+        setMessages((current) => [...current, { role: "assistant", text: reply }]);
+        speak(reply, () => setOrbState("speaking"), () => setOrbState("idle"));
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: `PC action failed: ${detail}` },
+        ]);
+        setOrbState("idle");
+      } finally {
+        setIsProcessing(false);
+      }
+      return;
+    }
 
     try {
       const response = await invoke<string>("ask_veylo", { prompt: clean });
@@ -107,28 +146,6 @@ export default function Home() {
   const muteSpeaking = () => {
     stopSpeaking();
     setOrbState("idle");
-  };
-
-  const runShell = async (confirmed = false) => {
-    const command = shellCommand.trim();
-    if (!command) return;
-    try {
-      const result = await invoke<{ exitCode: number | null; stdout: string; stderr: string }>(
-        "run_shell",
-        { command, confirmed },
-      );
-      setShellOutput(
-        [result.stdout, result.stderr].filter(Boolean).join("\n") ||
-          `Command exited with code ${result.exitCode ?? "unknown"}.`,
-      );
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      if (detail.startsWith("CONFIRMATION_REQUIRED:") && window.confirm(detail.slice("CONFIRMATION_REQUIRED:".length))) {
-        await runShell(true);
-        return;
-      }
-      setShellOutput(detail);
-    }
   };
 
   const handleQuickAction = async (prompt: string) => {
@@ -245,29 +262,6 @@ export default function Home() {
             Stop Speaking
           </button>
         )}
-        <details className="w-full max-w-xl rounded-2xl border border-white/10 bg-zinc-900/70 p-3 text-xs text-zinc-300">
-          <summary className="cursor-pointer">PC Shell Actions</summary>
-          <div className="mt-3 flex gap-2">
-            <input
-              value={shellCommand}
-              onChange={(event) => setShellCommand(event.target.value)}
-              placeholder="Enter a Windows command..."
-              className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/30 px-3 py-2 outline-none"
-            />
-            <button
-              type="button"
-              onClick={() => void runShell()}
-              className="rounded-xl bg-zinc-100 px-3 py-2 text-zinc-950"
-            >
-              Run
-            </button>
-          </div>
-          {shellOutput && (
-            <pre className="mt-3 max-h-32 overflow-auto whitespace-pre-wrap rounded-xl bg-black/40 p-3 text-zinc-400">
-              {shellOutput}
-            </pre>
-          )}
-        </details>
         <div className="w-full">
           <CommandBar
             value={command}
