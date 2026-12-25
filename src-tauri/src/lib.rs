@@ -421,6 +421,39 @@ fn set_volume(action: String) -> Result<String, String> {
 
   #[cfg(windows)]
   {
+    if let Ok(level) = action.parse::<u32>() {
+      if level > 100 {
+        return Err("Volume level must be between 0 and 100".to_string());
+      }
+      use windows::core::Interface;
+      use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+      };
+      use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+      use windows::Win32::System::Com::{
+        CoInitializeEx, CoCreateInstance, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+      };
+
+      unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+          CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .map_err(|error| format!("Could not initialize audio device: {error}"))?;
+        let device = enumerator
+          .GetDefaultAudioEndpoint(eRender, eMultimedia)
+          .map_err(|error| format!("Could not find output device: {error}"))?;
+        let endpoint: IAudioEndpointVolume = device
+          .Activate(CLSCTX_ALL, None)
+          .map_err(|error| format!("Could not activate volume control: {error}"))?;
+        endpoint
+          .SetMasterVolumeLevelScalar(level as f32 / 100.0, std::ptr::null())
+          .map_err(|error| format!("Could not set volume: {error}"))?;
+        endpoint.SetMute(false, std::ptr::null()).ok();
+        CoUninitialize();
+      }
+      return Ok(format!("Volume set to {level}%"));
+    }
+
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
       keybd_event, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP, KEYEVENTF_KEYUP,
     };
@@ -435,6 +468,48 @@ fn set_volume(action: String) -> Result<String, String> {
       keybd_event(key as u8, 0, KEYEVENTF_KEYUP, 0);
     }
     Ok(format!("Volume {action}"))
+  }
+}
+
+#[tauri::command]
+fn set_brightness(action: String) -> Result<String, String> {
+  #[cfg(not(windows))]
+  {
+    let _ = action;
+    return Err("Brightness control is currently supported only on Windows".to_string());
+  }
+
+  #[cfg(windows)]
+  {
+    let action = action.trim().to_lowercase();
+    let script = if let Ok(level) = action.parse::<u32>() {
+      if level > 100 {
+        return Err("Brightness level must be between 0 and 100".to_string());
+      }
+      format!(
+        "$methods=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; if(!$methods){exit 2}; foreach($m in $methods){$m.SetBrightness(1,{level}) | Out-Null}"
+      )
+    } else if action == "up" || action == "down" {
+      let delta = if action == "up" { 10 } else { -10 };
+      format!(
+        "$methods=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; $current=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1 -ExpandProperty CurrentBrightness; $level=[Math]::Max(0,[Math]::Min(100,$current+({delta}))); foreach($m in $methods){$m.SetBrightness(1,[uint32]$level) | Out-Null}"
+      )
+    } else {
+      return Err("Brightness action must be a percentage, up, or down".to_string());
+    };
+
+    let output = std::process::Command::new("powershell")
+      .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+      .output()
+      .map_err(|error| format!("Could not run brightness control: {error}"))?;
+    if output.status.success() {
+      Ok(format!("Brightness {action}"))
+    } else {
+      Err(format!(
+        "Brightness control failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+      ))
+    }
   }
 }
 
@@ -833,6 +908,10 @@ fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json
       let action = args.get("action").and_then(serde_json::Value::as_str).unwrap_or("");
       Ok(serde_json::json!(set_volume(action.to_string())?))
     }
+    "set_brightness" => {
+      let action = args.get("action").and_then(serde_json::Value::as_str).unwrap_or("");
+      Ok(serde_json::json!(set_brightness(action.to_string())?))
+    }
     "create_desktop_folder" => {
       let raw_name = args.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
       let parent_arg = args.get("parent").and_then(serde_json::Value::as_str);
@@ -888,7 +967,31 @@ fn find_case_insensitive(text: &str, needle: &str) -> Option<usize> {
 
 fn fast_local_intent(prompt: &str) -> Option<(&'static str, serde_json::Value)> {
   let lower = prompt.to_lowercase();
+  if lower.contains("brightness")
+    || lower.contains("rightness")
+    || lower.contains("brighness")
+    || lower.contains("bright ness")
+  {
+    let action = if lower.contains("down") || lower.contains("lower") || lower.contains("decrease") {
+      "down"
+    } else if lower.contains("up") || lower.contains("higher") || lower.contains("increase") {
+      "up"
+    } else {
+      prompt.split_whitespace()
+        .find_map(|word| word.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok())
+        .map(|level| level.to_string())
+        .unwrap_or_else(|| "up".to_string())
+    };
+    return Some(("set_brightness", serde_json::json!({"action": action})));
+  }
   if lower.contains("volume") || lower.contains("speaker") {
+    if let Some(level) = prompt
+      .split_whitespace()
+      .filter_map(|word| word.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok())
+      .next()
+    {
+      return Some(("set_volume", serde_json::json!({"action": level.to_string()})));
+    }
     let action = if lower.contains("mute") && !lower.contains("unmute") {
       "mute"
     } else if lower.contains("down") || lower.contains("lower") || lower.contains("decrease") {
@@ -966,6 +1069,7 @@ fn local_tool_reply(tool: &str, result: &serde_json::Value) -> String {
     "create_desktop_folder" => "Done — folder created.".to_string(),
     "open_app" | "open_allowlisted_app" => "Done.".to_string(),
     "set_volume" => "Done.".to_string(),
+    "set_brightness" => "Done.".to_string(),
     "find_and_open_profile" | "find_and_open_pc" => "Done.".to_string(),
     _ => "Done.".to_string(),
   }
@@ -1030,6 +1134,7 @@ pub fn run() {
       open_app,
       get_pc_time,
       set_volume,
+      set_brightness,
       create_desktop_folder,
       find_and_open_profile,
       find_and_open_pc,
