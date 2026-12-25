@@ -412,6 +412,24 @@ fn get_pc_time() -> Result<String, String> {
 }
 
 #[tauri::command]
+fn lock_pc() -> Result<String, String> {
+  #[cfg(not(windows))]
+  {
+    return Err("Lock screen is supported only on Windows".to_string());
+  }
+
+  #[cfg(windows)]
+  {
+    unsafe {
+      if windows_sys::Win32::System::Shutdown::LockWorkStation() == 0 {
+        return Err("Windows refused to lock the workstation".to_string());
+      }
+    }
+    Ok("PC locked".to_string())
+  }
+}
+
+#[tauri::command]
 fn set_volume(action: String) -> Result<String, String> {
   #[cfg(not(windows))]
   {
@@ -425,7 +443,6 @@ fn set_volume(action: String) -> Result<String, String> {
       if level > 100 {
         return Err("Volume level must be between 0 and 100".to_string());
       }
-      use windows::core::Interface;
       use windows::Win32::Media::Audio::{
         eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
       };
@@ -487,12 +504,12 @@ fn set_brightness(action: String) -> Result<String, String> {
         return Err("Brightness level must be between 0 and 100".to_string());
       }
       format!(
-        "$methods=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; if(!$methods){exit 2}; foreach($m in $methods){$m.SetBrightness(1,{level}) | Out-Null}"
+        "$methods=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; if(!$methods){{exit 2}}; foreach($m in $methods){{$m.SetBrightness(1,{level}) | Out-Null}}"
       )
     } else if action == "up" || action == "down" {
       let delta = if action == "up" { 10 } else { -10 };
       format!(
-        "$methods=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; $current=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1 -ExpandProperty CurrentBrightness; $level=[Math]::Max(0,[Math]::Min(100,$current+({delta}))); foreach($m in $methods){$m.SetBrightness(1,[uint32]$level) | Out-Null}"
+        "$methods=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; $current=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1 -ExpandProperty CurrentBrightness; $level=[Math]::Max(0,[Math]::Min(100,$current+({delta}))); foreach($m in $methods){{$m.SetBrightness(1,[uint32]$level) | Out-Null}}"
       )
     } else {
       return Err("Brightness action must be a percentage, up, or down".to_string());
@@ -514,7 +531,7 @@ fn set_brightness(action: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn create_desktop_folder(name: String, parent: Option<String>) -> Result<String, String> {
+fn create_desktop_folder_nested(name: String, parent: Option<String>) -> Result<String, String> {
   let name = name.trim();
   if name.is_empty()
     || matches!(name, "." | "..")
@@ -553,6 +570,11 @@ fn create_desktop_folder(name: String, parent: Option<String>) -> Result<String,
   std::fs::create_dir_all(&path)
     .map_err(|error| format!("Could not create desktop folder: {error}"))?;
   Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn create_desktop_folder(name: String) -> Result<String, String> {
+  create_desktop_folder_nested(name, None)
 }
 
 #[tauri::command]
@@ -829,12 +851,33 @@ fn open_app(app: String) -> Result<String, String> {
 
   #[cfg(windows)]
   {
-    let query = app.trim();
+    let mut query = app.trim().to_lowercase();
+    for phrase in [
+      "for me", "please", "can you", "could you", "open", "launch", "start",
+    ] {
+      query = query
+        .replace(&format!("{phrase} "), "")
+        .replace(&format!(" {phrase}"), "")
+        .trim()
+        .to_string();
+    }
+    query = query
+      .trim_end_matches(['.', '!', '?'])
+      .trim()
+      .to_string();
+    if query == "start" || query == "start menu" {
+      let shell = system_root_path("explorer.exe")?;
+      std::process::Command::new(shell)
+        .arg("shell:::{2559a1f4-21d7-11d4-bdaf-00c04f60b9f0}")
+        .spawn()
+        .map_err(|error| format!("Could not open Start menu: {error}"))?;
+      return Ok("Opened Start menu".to_string());
+    }
     if query.is_empty() || query.contains(['\\', '/']) || query.contains("..") {
       return Err("App name must be provided without a path".to_string());
     }
 
-    if let Some(shortcut) = find_shortcut(query) {
+    if let Some(shortcut) = find_shortcut(&query) {
       let shell = system_root_path("explorer.exe")?;
       std::process::Command::new(shell)
         .arg(shortcut)
@@ -843,7 +886,7 @@ fn open_app(app: String) -> Result<String, String> {
       return Ok(format!("Opened {}", query));
     }
 
-    if let Some(executable) = registered_app_path(query) {
+    if let Some(executable) = registered_app_path(&query) {
       std::process::Command::new(executable)
         .spawn()
         .map_err(|error| format!("Could not launch registered app: {error}"))?;
@@ -894,6 +937,89 @@ async fn gemini_request(prompt: &str) -> Result<String, String> {
   gemini_text(&body).ok_or_else(|| "Gemini returned an unexpected response".to_string())
 }
 
+async fn gemini_grounded_lookup(app: &str) -> Result<serde_json::Value, String> {
+  let api_key = load_gemini_key()?;
+  let model = gemini_model();
+  let endpoint_path = format!("/v1beta/models/{model}:generateContent");
+  let endpoint = format!("https://generativelanguage.googleapis.com{endpoint_path}");
+  let prompt = format!(
+    "Research {app:?} for installing or opening it on Windows. Use web grounding and official sources only. Return ONLY valid JSON with keys: app, winget_id (string or null), official_source (string or null), summary (string), confidence (number 0-1), can_open (boolean). Never include shell commands or executable paths."
+  );
+  let response = reqwest::Client::builder()
+    .timeout(std::time::Duration::from_secs(20))
+    .build()
+    .map_err(|error| format!("Could not create Gemini client: {error}"))?
+    .post(endpoint)
+    .header("x-goog-api-key", api_key)
+    .json(&serde_json::json!({
+      "contents": [{ "parts": [{ "text": prompt }] }],
+      "tools": [{ "google_search": {} }]
+    }))
+    .send()
+    .await
+    .map_err(|error| format!("Grounded lookup failed: {error}"))?;
+  let status = response.status();
+  let body = response.json::<serde_json::Value>().await
+    .map_err(|error| format!("Could not read grounded lookup: {error}"))?;
+  if !status.is_success() {
+    let message = body.pointer("/error/message").and_then(serde_json::Value::as_str).unwrap_or("Lookup returned an error");
+    return Err(format!("Gemini lookup error ({status}): {message}"));
+  }
+  let text = gemini_text(&body).ok_or_else(|| "Grounded lookup returned no text".to_string())?;
+  parse_json_object(&text).ok_or_else(|| "Grounded lookup did not return valid JSON".to_string())
+}
+
+#[tauri::command]
+async fn lookup_app(app: String) -> Result<serde_json::Value, String> {
+  let app = app.trim();
+  if app.is_empty() || app.contains(['/', '\\']) || app.contains("..") {
+    return Err("App name must not be a path".to_string());
+  }
+  gemini_grounded_lookup(app).await
+}
+
+fn valid_winget_id(package_id: &str) -> bool {
+  !package_id.is_empty()
+    && package_id.len() <= 160
+    && package_id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+#[tauri::command]
+fn install_app(package_id: String) -> Result<serde_json::Value, String> {
+  if !valid_winget_id(&package_id) {
+    return Err("Invalid Winget package ID".to_string());
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = package_id;
+    return Err("App installation is supported only on Windows".to_string());
+  }
+  #[cfg(windows)]
+  {
+    let system_root = std::env::var("SystemRoot")
+      .map(std::path::PathBuf::from)
+      .map_err(|_| "SystemRoot is unavailable".to_string())?;
+    let winget = system_root.join(r"System32\winget.exe");
+    let output = std::process::Command::new(winget)
+      .args([
+        "install",
+        "--exact",
+        "--id",
+        package_id.as_str(),
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+      ])
+      .output()
+      .map_err(|error| format!("Could not start Winget: {error}"))?;
+    Ok(serde_json::json!({
+      "success": output.status.success(),
+      "exit_code": output.status.code(),
+      "stdout": String::from_utf8_lossy(&output.stdout).to_string(),
+      "stderr": String::from_utf8_lossy(&output.stderr).to_string()
+    }))
+  }
+}
+
 fn parse_json_object(text: &str) -> Option<serde_json::Value> {
   let trimmed = text.trim();
   let trimmed = trimmed.strip_prefix("```json").or_else(|| trimmed.strip_prefix("```")).unwrap_or(trimmed);
@@ -904,6 +1030,7 @@ fn parse_json_object(text: &str) -> Option<serde_json::Value> {
 fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
   match tool {
     "get_pc_time" => Ok(serde_json::json!(get_pc_time()?)),
+    "lock_pc" => Ok(serde_json::json!(lock_pc()?)),
     "set_volume" => {
       let action = args.get("action").and_then(serde_json::Value::as_str).unwrap_or("");
       Ok(serde_json::json!(set_volume(action.to_string())?))
@@ -926,7 +1053,7 @@ fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json
       } else {
         (None, raw_name.trim().to_string())
       };
-      Ok(serde_json::json!(create_desktop_folder(name, parent)?))
+      Ok(serde_json::json!(create_desktop_folder_nested(name, parent)?))
     }
     "get_pc_summary" => get_pc_summary(),
     "list_folder_names" => {
@@ -953,6 +1080,24 @@ fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json
   }
 }
 
+#[tauri::command]
+fn execute_veylo_action(action: String, payload: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+  let payload = payload.unwrap_or_else(|| serde_json::json!({}));
+  match execute_local_tool(&action, &payload) {
+    Ok(result) => Ok(serde_json::json!({
+      "ok": true,
+      "action": action,
+      "message": "Action completed",
+      "result": result
+    })),
+    Err(error) => Ok(serde_json::json!({
+      "ok": false,
+      "action": action,
+      "message": error
+    })),
+  }
+}
+
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
   text.get(..prefix.len())
     .filter(|candidate| candidate.to_lowercase() == prefix.to_lowercase())
@@ -973,14 +1118,17 @@ fn fast_local_intent(prompt: &str) -> Option<(&'static str, serde_json::Value)> 
     || lower.contains("bright ness")
   {
     let action = if lower.contains("down") || lower.contains("lower") || lower.contains("decrease") {
-      "down"
+      "down".to_string()
     } else if lower.contains("up") || lower.contains("higher") || lower.contains("increase") {
-      "up"
+      "up".to_string()
+    } else if let Some(level) = prompt
+      .split_whitespace()
+      .filter_map(|word| word.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok())
+      .next()
+    {
+      level.to_string()
     } else {
-      prompt.split_whitespace()
-        .find_map(|word| word.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok())
-        .map(|level| level.to_string())
-        .unwrap_or_else(|| "up".to_string())
+      "up".to_string()
     };
     return Some(("set_brightness", serde_json::json!({"action": action})));
   }
@@ -1076,11 +1224,15 @@ fn local_tool_reply(tool: &str, result: &serde_json::Value) -> String {
 }
 
 #[tauri::command]
-async fn ask_veylo(prompt: String) -> Result<serde_json::Value, String> {
+async fn ask_veylo(prompt: String, context: Option<String>) -> Result<serde_json::Value, String> {
   let prompt = prompt.trim();
   if prompt.is_empty() {
     return Err("Prompt cannot be empty".to_string());
   }
+  let context_prefix = context
+    .filter(|value| !value.trim().is_empty())
+    .map(|value| format!("Conversation memory:\n{value}\n\n"))
+    .unwrap_or_default();
 
   if let Some((tool, args)) = fast_local_intent(prompt) {
     let result = execute_local_tool(tool, &args)?;
@@ -1092,7 +1244,7 @@ async fn ask_veylo(prompt: String) -> Result<serde_json::Value, String> {
   }
 
   let tool_prompt = format!(
-    "You control Veylo and may use exactly these local tools: get_pc_time(args {{}}), set_volume(args {{action:\"up\"|\"down\"|\"mute\"}}), create_desktop_folder(args {{name, parent?}}), get_pc_summary(args {{}}), list_folder_names(args {{folder}}), open_allowlisted_app(args {{app}}), open_app(args {{app}}), find_and_open_profile(args {{query}}), find_and_open_pc(args {{query}}). For create_desktop_folder, use args {{\"name\":\"mpiani\",\"parent\":\"oal\"}} when creating mpiani inside Desktop/oal. Use a one-component parent name only; never pass a path or drive prefix. The user may have typos or wrong letter case. Infer likely intent, normalize case, and choose the closest reasonable existing name; do not repeat an ambiguity as a failure unless genuinely indistinguishable. Use set_volume for volume up/down/mute requests. Use find_and_open_pc for requests to find/open anything across the whole accessible PC, including hidden filesystem entries; use find_and_open_profile for Desktop or user-profile-only requests. Use open_app for registered apps or Start Menu names. If a tool is needed, respond ONLY with JSON {{\"tool\":\"tool_name\",\"args\":{{...}}}}. Otherwise respond ONLY with JSON {{\"reply\":\"...\"}}. Never claim an action occurred unless a tool was executed. User request: {prompt}"
+    "{context_prefix}You control Veylo and may use exactly these local tools: lock_pc(args {{}}), get_pc_time(args {{}}), set_volume(args {{action:\"up\"|\"down\"|\"mute\"|\"0..100\"}}), set_brightness(args {{action:\"up\"|\"down\"|\"0..100\"}}), create_desktop_folder(args {{name, parent?}}), get_pc_summary(args {{}}), list_folder_names(args {{folder}}), open_allowlisted_app(args {{app}}), open_app(args {{app}}), find_and_open_profile(args {{query}}), find_and_open_pc(args {{query}}). For create_desktop_folder, use args {{\"name\":\"mpiani\",\"parent\":\"oal\"}} when creating mpiani inside Desktop/oal. Use a one-component parent name only; never pass a path or drive prefix. The user may have typos or wrong letter case. Infer likely intent; brightness, rightness, brighness, righness mean screen brightness, not volume. Use lock_pc for lock/screen lock requests. Use set_volume for volume up/down/mute or exact percentages. Use set_brightness for screen brightness up/down or exact percentages. Use find_and_open_pc for requests to find/open anything across the whole accessible PC, including hidden filesystem entries; use find_and_open_profile for Desktop or user-profile-only requests. Use open_app for registered apps or Start Menu names. If a tool is needed, respond ONLY with JSON {{\"tool\":\"tool_name\",\"args\":{{...}}}}. Otherwise respond ONLY with JSON {{\"reply\":\"...\"}}. Never claim an action occurred unless a tool was executed. User request: {prompt}"
   );
   let first = gemini_request(&tool_prompt).await?;
   let parsed = parse_json_object(&first)
@@ -1105,7 +1257,14 @@ async fn ask_veylo(prompt: String) -> Result<serde_json::Value, String> {
   let tool = parsed.get("tool").and_then(serde_json::Value::as_str)
     .ok_or_else(|| "Gemini tool response has no tool name".to_string())?;
   let args = parsed.get("args").cloned().unwrap_or(serde_json::json!({}));
-  let result = execute_local_tool(tool, &args)?;
+  let dispatched = execute_veylo_action(tool.to_string(), Some(args))?;
+  if dispatched.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+    return Err(dispatched.get("message")
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or("The local action failed")
+      .to_string());
+  }
+  let result = dispatched.get("result").cloned().unwrap_or(serde_json::json!(null));
   Ok(serde_json::json!({
     "reply": local_tool_reply(tool, &result),
     "tool_used": tool,
@@ -1128,11 +1287,15 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       ask_veylo,
+      lookup_app,
+      install_app,
       get_pc_summary,
       list_folder_names,
       open_allowlisted_app,
       open_app,
       get_pc_time,
+      lock_pc,
+      execute_veylo_action,
       set_volume,
       set_brightness,
       create_desktop_folder,

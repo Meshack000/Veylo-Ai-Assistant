@@ -15,11 +15,20 @@ type Message = {
   toolUsed?: string | null;
 };
 
-type HistoryRecord = {
-  timestamp: string;
-  prompt: string;
-  reply: string;
-  tool_used: string | null;
+type Chat = {
+  id: string;
+  title: string;
+  updatedAt: string;
+  messages: Message[];
+};
+
+type AppProposal = {
+  app: string;
+  winget_id: string | null;
+  official_source: string | null;
+  summary: string;
+  confidence: number;
+  can_open: boolean;
 };
 
 export default function Home() {
@@ -28,30 +37,67 @@ export default function Home() {
   const [orbState, setOrbState] = useState<OrbState>("idle");
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [history, setHistory] = useState<HistoryRecord[]>([]);
+  const [chats, setChats] = useState<Chat[]>([]);
+  const [activeChatId, setActiveChatId] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [appProposal, setAppProposal] = useState<AppProposal | null>(null);
   const listeningStopRef = useRef<(() => void) | null>(null);
   const voiceTranscriptRef = useRef("");
   const isListeningRef = useRef(false);
 
   useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
-    invoke<HistoryRecord[]>("get_task_history")
-      .then(setHistory)
-      .catch(() => undefined);
+    try {
+      const stored = localStorage.getItem("veylo-chats");
+      if (stored) {
+        const parsed = JSON.parse(stored) as Chat[];
+        if (parsed.length > 0) {
+          setChats(parsed);
+          setActiveChatId(parsed[0].id);
+          setMessages(parsed[0].messages);
+          return;
+        }
+      }
+    } catch {
+      // Start with an empty chat if stored history is unavailable.
+    }
+    const id = crypto.randomUUID();
+    const chat: Chat = { id, title: "New chat", updatedAt: new Date().toISOString(), messages: [] };
+    setChats([chat]);
+    setActiveChatId(id);
   }, []);
 
-  const rememberTask = (prompt: string, reply: string, toolUsed: string | null) => {
-    const record: HistoryRecord = {
-      timestamp: new Date().toISOString(),
-      prompt,
-      reply,
-      tool_used: toolUsed,
-    };
-    setHistory((current) => [record, ...current].slice(0, 100));
-    if ("__TAURI_INTERNALS__" in window) {
-      void invoke("record_task", { prompt, reply, tool_used: toolUsed }).catch(() => undefined);
+  const saveChats = (next: Chat[]) => {
+    setChats(next);
+    try {
+      localStorage.setItem("veylo-chats", JSON.stringify(next));
+    } catch {
+      // The in-memory chat still remains usable if storage fails.
     }
+  };
+
+  const rememberTask = (prompt: string, reply: string, toolUsed: string | null) => {
+    setChats((current) => {
+      const next = current.map((chat) =>
+        chat.id === activeChatId
+          ? {
+              ...chat,
+              title: chat.title === "New chat" ? prompt.slice(0, 36) : chat.title,
+              updatedAt: new Date().toISOString(),
+              messages: [
+                ...chat.messages,
+                { role: "user" as const, text: prompt },
+                { role: "assistant" as const, text: reply, toolUsed },
+              ],
+            }
+          : chat,
+      );
+      try {
+        localStorage.setItem("veylo-chats", JSON.stringify(next));
+      } catch {
+        // Ignore storage errors.
+      }
+      return next;
+    });
   };
 
   const deleteDesktopIntent = (prompt: string) => {
@@ -103,6 +149,87 @@ export default function Home() {
     setMessages((current) => [...current, { role: "user", text: clean }]);
     setIsProcessing(true);
     setOrbState("thinking");
+
+    const openIntent = clean.match(/^(?:please\s+)?(?:can you\s+|could you\s+)?(?:open|launch|start)\s+(.+)$/i);
+    if (openIntent) {
+      const target = openIntent[1]
+        .replace(/\b(?:for me|please)\b/gi, "")
+        .replace(/[.!?]+$/, "")
+        .trim();
+      if (target) {
+        try {
+          const reply =
+            /^(?:the\s+)?start(?:\s+menu)?$/i.test(target)
+              ? await invoke<string>("open_app", { app: "start menu" })
+              : await invoke<string>("open_app", { app: target });
+          setMessages((current) => [
+            ...current,
+            { role: "assistant", text: reply, toolUsed: "open_app" },
+          ]);
+          rememberTask(clean, reply, "open_app");
+          setOrbState("idle");
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          try {
+            const proposal = await invoke<AppProposal>("lookup_app", { app: target });
+            setAppProposal(proposal);
+            setMessages((current) => [
+              ...current,
+              {
+                role: "assistant",
+                text: proposal.summary || `I found a possible match for ${proposal.app}. Confirm installation to continue.`,
+                toolUsed: "lookup_app",
+              },
+            ]);
+          } catch {
+            setMessages((current) => [
+              ...current,
+              { role: "assistant", text: `I couldn't open that: ${detail}`, toolUsed: "open_app" },
+            ]);
+          }
+          setOrbState("idle");
+        } finally {
+          setIsProcessing(false);
+        }
+        return;
+      }
+    }
+
+    const lockIntent =
+      /\block\b/.test(clean.toLowerCase()) &&
+      (/\b(pc|computer|screen|workstation)\b/.test(clean.toLowerCase()) ||
+        clean.toLowerCase().includes("lock"));
+    if (lockIntent) {
+      if (!window.confirm("Lock this PC now?")) {
+        const reply = "Cancelled.";
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: reply, toolUsed: "lock_pc" },
+        ]);
+        rememberTask(clean, reply, "lock_pc");
+        setOrbState("idle");
+        setIsProcessing(false);
+        return;
+      }
+      try {
+        const reply = await invoke<string>("lock_pc");
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: reply, toolUsed: "lock_pc" },
+        ]);
+        rememberTask(clean, reply, "lock_pc");
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setMessages((current) => [
+          ...current,
+          { role: "assistant", text: `Lock failed: ${detail}`, toolUsed: "lock_pc" },
+        ]);
+      } finally {
+        setOrbState("idle");
+        setIsProcessing(false);
+      }
+      return;
+    }
 
     const systemAction = systemActionIntent(clean);
     if (systemAction) {
@@ -194,7 +321,13 @@ export default function Home() {
     try {
       const response = await invoke<{ reply: string; tool_used: string | null; result: unknown }>(
         "ask_veylo",
-        { prompt: clean },
+        {
+          prompt: clean,
+          context: messages
+            .slice(-12)
+            .map((message) => `${message.role === "user" ? "User" : "Veylo"}: ${message.text}`)
+            .join("\n"),
+        },
       );
       const reply = response.reply.trim() || "Veylo returned an empty response.";
       setMessages((current) => [
@@ -268,6 +401,34 @@ export default function Home() {
     setOrbState("idle");
   };
 
+  const confirmAppInstall = async () => {
+    if (!appProposal?.winget_id) return;
+    setIsProcessing(true);
+    setOrbState("thinking");
+    try {
+      const result = await invoke<{ success: boolean; exit_code: number | null; stderr: string }>(
+        "install_app",
+        { packageId: appProposal.winget_id },
+      );
+      const reply = result.success ? "Done." : `Installation failed: ${result.stderr || "Unknown error"}`;
+      setMessages((current) => [
+        ...current,
+        { role: "assistant", text: reply, toolUsed: "install_app" },
+      ]);
+      rememberTask(appProposal.app, reply, "install_app");
+      setAppProposal(null);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      setMessages((current) => [
+        ...current,
+        { role: "assistant", text: `Installation failed: ${detail}`, toolUsed: "install_app" },
+      ]);
+    } finally {
+      setIsProcessing(false);
+      setOrbState("idle");
+    }
+  };
+
   const handleQuickAction = async (prompt: string) => {
     if (prompt === "Open Chrome") {
       await sendCommand(prompt);
@@ -283,16 +444,18 @@ export default function Home() {
   };
 
   const startNewChat = () => {
+    const id = crypto.randomUUID();
+    const chat: Chat = { id, title: "New chat", updatedAt: new Date().toISOString(), messages: [] };
+    saveChats([chat, ...chats]);
+    setActiveChatId(id);
     setMessages([]);
     setCommand("");
     setOrbState("idle");
   };
 
-  const openHistoryRecord = (record: HistoryRecord) => {
-    setMessages([
-      { role: "user", text: record.prompt },
-      { role: "assistant", text: record.reply, toolUsed: record.tool_used },
-    ]);
+  const openChat = (chat: Chat) => {
+    setActiveChatId(chat.id);
+    setMessages(chat.messages);
   };
 
   return (
@@ -318,17 +481,17 @@ export default function Home() {
               <p className="mb-2 px-2 text-[10px] font-medium uppercase tracking-[0.18em] text-zinc-600">
                 Recent
               </p>
-              {history.length === 0 ? (
-                <p className="px-2 py-3 text-sm text-zinc-600">No history yet</p>
+              {chats.length === 0 ? (
+                <p className="px-2 py-3 text-sm text-zinc-600">No chats yet</p>
               ) : (
-                history.map((record, index) => (
+                chats.map((chat) => (
                   <button
-                    key={`${record.timestamp}-${index}`}
+                    key={chat.id}
                     type="button"
-                    onClick={() => openHistoryRecord(record)}
+                    onClick={() => openChat(chat)}
                     className="mb-1 w-full truncate rounded-lg px-3 py-2 text-left text-sm text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100"
                   >
-                    {record.prompt}
+                    {chat.title}
                   </button>
                 ))
               )}
@@ -410,6 +573,42 @@ export default function Home() {
           )}
 
           <footer className="flex shrink-0 flex-col items-center gap-3 px-4 pb-5">
+            {appProposal && (
+              <div className="w-full max-w-xl rounded-2xl border border-amber-300/20 bg-amber-950/20 p-3 text-sm">
+                <p className="font-medium text-zinc-200">{appProposal.app}</p>
+                <p className="mt-1 text-xs text-zinc-400">{appProposal.summary}</p>
+                {appProposal.official_source && (
+                  <p className="mt-1 truncate text-xs text-zinc-500">{appProposal.official_source}</p>
+                )}
+                {appProposal.winget_id ? (
+                  <div className="mt-3 flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAppProposal(null)}
+                      className="rounded-xl border border-white/10 px-3 py-2 text-xs text-zinc-300"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={confirmAppInstall}
+                      disabled={isProcessing}
+                      className="rounded-xl bg-zinc-100 px-3 py-2 text-xs text-zinc-950 disabled:opacity-50"
+                    >
+                      Confirm install
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setAppProposal(null)}
+                    className="mt-3 rounded-xl border border-white/10 px-3 py-2 text-xs text-zinc-300"
+                  >
+                    Close
+                  </button>
+                )}
+              </div>
+            )}
             <QuickActions onAction={handleQuickAction} />
             {orbState === "speaking" && (
               <button
