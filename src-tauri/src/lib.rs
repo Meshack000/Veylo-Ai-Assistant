@@ -688,7 +688,7 @@ fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json
   }
 }
 
-fn strip_prefix_ci(text: &str, prefix: &str) -> Option<&str> {
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
   text.get(..prefix.len())
     .filter(|candidate| candidate.to_lowercase() == prefix.to_lowercase())
     .map(|_| &text[prefix.len()..])
@@ -729,13 +729,21 @@ fn fast_local_intent(prompt: &str) -> Option<(&'static str, serde_json::Value)> 
       }
     }
 
-    if let Some(name) = remainder.split_once("named ").map(|(_, name)| name).or_else(|| {
-      remainder.strip_prefix("called ").or_else(|| Some(remainder))
-    }) {
-      let name = name.trim().trim_end_matches(['.', '!', '?']);
-      if !name.is_empty() {
-        return Some(("create_desktop_folder", serde_json::json!({"name": name})));
+    let mut name = remainder;
+    if let Some(rest) = strip_prefix_ci(name, "named ") {
+      name = rest;
+    } else if let Some(rest) = strip_prefix_ci(name, "called ") {
+      name = rest;
+    }
+    for location in [" on my desktop", " on desktop", " on the desktop"] {
+      if let Some(index) = find_case_insensitive(name, location) {
+        name = name.get(..index).unwrap_or(name).trim();
+        break;
       }
+    }
+    let name = name.trim().trim_end_matches(['.', '!', '?']);
+    if !name.is_empty() {
+      return Some(("create_desktop_folder", serde_json::json!({"name": name})));
     }
   }
 
@@ -757,15 +765,10 @@ fn local_tool_reply(tool: &str, result: &serde_json::Value) -> String {
     "get_pc_time" => result.as_str()
       .map(|time| format!("The local time is {time}."))
       .unwrap_or_else(|| "I got the local time.".to_string()),
-    "create_desktop_folder" => result.as_str()
-      .map(|path| format!("Created {path}."))
-      .unwrap_or_else(|| "The folder was created.".to_string()),
-    "open_app" | "open_allowlisted_app" => "The app should now be open.",
-    "find_and_open_profile" | "find_and_open_pc" => result.get("matched")
-      .and_then(serde_json::Value::as_str)
-      .map(|path| format!("Opened {path}."))
-      .unwrap_or_else(|| "I opened the best match.".to_string()),
-    _ => "The local action completed.",
+    "create_desktop_folder" => "Done — folder created.".to_string(),
+    "open_app" | "open_allowlisted_app" => "Done.".to_string(),
+    "find_and_open_profile" | "find_and_open_pc" => "Done.".to_string(),
+    _ => "Done.".to_string(),
   }
 }
 
