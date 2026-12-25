@@ -1,7 +1,6 @@
 "use client";
 
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Menu, MessageSquarePlus, VolumeX } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
@@ -54,85 +53,6 @@ export default function Home() {
   const isProcessingRef = useRef(false);
   const voiceEnabledRef = useRef(true);
   const wakeCycleTimerRef = useRef<number | null>(null);
-  const nativeVoiceStartedRef = useRef(false);
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const audioIdleTimerRef = useRef<number | null>(null);
-
-  const playLivePcm = (base64: string) => {
-    try {
-      const binary = atob(base64);
-      const bytes = new Uint8Array(binary.length);
-      for (let index = 0; index < binary.length; index += 1) {
-        bytes[index] = binary.charCodeAt(index);
-      }
-      const context = audioContextRef.current ?? new AudioContext();
-      audioContextRef.current = context;
-      if (context.state === "suspended") void context.resume();
-
-      const pcm = new Int16Array(bytes.buffer);
-      const buffer = context.createBuffer(1, pcm.length, 24000);
-      const channel = buffer.getChannelData(0);
-      for (let index = 0; index < pcm.length; index += 1) {
-        channel[index] = pcm[index] / 32768;
-      }
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      source.connect(context.destination);
-      setOrbState("speaking");
-      source.start();
-      source.onended = () => {
-        if (audioIdleTimerRef.current !== null) window.clearTimeout(audioIdleTimerRef.current);
-        audioIdleTimerRef.current = window.setTimeout(() => setOrbState("idle"), 250);
-      };
-    } catch {
-      // Ignore malformed/native audio chunks; the text transcript remains available.
-    }
-  };
-
-  useEffect(() => {
-    let unlisteners: UnlistenFn[] = [];
-    let cancelled = false;
-
-    const setup = async () => {
-      unlisteners.push(
-        await listen<string>("veylo-live-user-transcript", (event) => {
-          const transcript = event.payload.trim();
-          if (transcript) setInterimTranscript(transcript);
-        }),
-      );
-      unlisteners.push(
-        await listen<string>("veylo-live-model-transcript", (event) => {
-          const transcript = event.payload.trim();
-          if (transcript) {
-            setMessages((current) => [...current, { role: "assistant", text: transcript }]);
-          }
-        }),
-      );
-      unlisteners.push(
-        await listen<string>("veylo-live-audio", (event) => playLivePcm(event.payload)),
-      );
-      if (!cancelled && !nativeVoiceStartedRef.current) {
-        nativeVoiceStartedRef.current = true;
-        try {
-          await invoke<string>("start_native_voice");
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          setMessages((current) => [
-            ...current,
-            { role: "assistant", text: `Native voice unavailable: ${detail}` },
-          ]);
-        }
-      }
-    };
-    void setup();
-
-    return () => {
-      cancelled = true;
-      unlisteners.forEach((unlisten) => unlisten());
-      if (audioIdleTimerRef.current !== null) window.clearTimeout(audioIdleTimerRef.current);
-      void audioContextRef.current?.close();
-    };
-  }, []);
 
   useEffect(() => {
     try {
@@ -190,12 +110,9 @@ export default function Home() {
   };
 
   const deleteDesktopIntent = (prompt: string) => {
-    const lower = prompt.toLowerCase();
-    const deleteIndex = ["delete", "remove"].map((word) => lower.indexOf(word)).find((index) => index >= 0);
-    if (deleteIndex === undefined) return null;
-    let remainder = prompt
-      .slice(deleteIndex + (lower.slice(deleteIndex).startsWith("delete") ? "delete".length : "remove".length))
-      .trim();
+    const match = prompt.match(/^(?:please\s+)?(?:(?:can|could) you\s+)?(?:delete|remove)\s+(.+)$/i);
+    if (!match) return null;
+    let remainder = match[1].trim().replace(/[.!?]+$/, "");
     for (const location of [" from the desktop", " on my desktop", " on the desktop", " on desktop", " from my desktop", " from desktop"]) {
       const locationIndex = remainder.toLowerCase().indexOf(location);
       if (locationIndex >= 0) {
@@ -230,7 +147,7 @@ export default function Home() {
     return null;
   };
 
-  const sendCommand = async (text: string) => {
+  const runCommand = async (text: string) => {
     const clean = text.trim();
     if (!clean || isProcessing) return;
 
@@ -283,8 +200,6 @@ export default function Home() {
         } finally {
           isProcessingRef.current = false;
           setIsProcessing(false);
-          wakeListeningRef.current = true;
-          wakeCycleTimerRef.current = window.setTimeout(startWakeListening, 500);
         }
         return;
       }
@@ -457,8 +372,23 @@ export default function Home() {
     } finally {
       isProcessingRef.current = false;
       setIsProcessing(false);
-      wakeListeningRef.current = true;
-      wakeCycleTimerRef.current = window.setTimeout(startWakeListening, 500);
+    }
+  };
+
+  const resumeWakeListening = (delay = 500) => {
+    if (wakeCycleTimerRef.current !== null) window.clearTimeout(wakeCycleTimerRef.current);
+    wakeListeningRef.current = true;
+    wakeCycleTimerRef.current = window.setTimeout(startWakeListening, delay);
+  };
+
+  const sendCommand = async (text: string) => {
+    if (!text.trim() || isProcessingRef.current) return;
+    try {
+      await runCommand(text);
+    } finally {
+      isProcessingRef.current = false;
+      setIsProcessing(false);
+      resumeWakeListening();
     }
   };
   sendCommandRef.current = sendCommand;
@@ -466,7 +396,7 @@ export default function Home() {
   voiceEnabledRef.current = voiceEnabled;
 
   const startWakeListening = () => {
-    if (!isSpeechRecognitionSupported() || isProcessingRef.current || !wakeListeningRef.current) return;
+    if (!isSpeechRecognitionSupported() || isProcessingRef.current || isListeningRef.current || !wakeListeningRef.current) return;
     wakeListeningRef.current = true;
     setIsListening(true);
     setOrbState("listening");
@@ -516,28 +446,16 @@ export default function Home() {
       },
       onError: (error) => {
         setIsListening(false);
-        const permissionError =
-          error.toLowerCase().includes("permission") ||
-          error.toLowerCase().includes("denied") ||
-          error.toLowerCase().includes("not allowed");
-        if (permissionError) {
+        if (/permission|denied|not allowed|network|no microphone/i.test(error)) {
           wakeListeningRef.current = false;
+          setOrbState("idle");
           setMessages((current) => [
             ...current,
             { role: "assistant", text: `Hands-free microphone unavailable: ${error}` },
           ]);
           return;
         }
-        if (error === "Speech recognition network error.") {
-          wakeListeningRef.current = false;
-          setMessages((current) => [
-            ...current,
-            { role: "assistant", text: "Hands-free voice is unavailable in this WebView: speech recognition network error. Typing and manual mic can still work if this WebView exposes a recognition service." },
-          ]);
-          return;
-        }
-        wakeListeningRef.current = true;
-        wakeCycleTimerRef.current = window.setTimeout(startWakeListening, 3000);
+        resumeWakeListening(1500);
       },
     });
   };
@@ -557,11 +475,10 @@ export default function Home() {
 
   const toggleMic = () => {
     if (isProcessing) return;
-    if (wakeListeningRef.current) {
-      wakeListeningRef.current = false;
-      wakeStopRef.current?.();
-      setIsListening(false);
-    }
+    wakeListeningRef.current = false;
+    if (wakeCycleTimerRef.current !== null) window.clearTimeout(wakeCycleTimerRef.current);
+    wakeStopRef.current?.();
+    wakeStopRef.current = null;
     if (isListeningRef.current) {
       listeningStopRef.current?.();
       isListeningRef.current = false;
@@ -575,7 +492,7 @@ export default function Home() {
     setOrbState("listening");
     isListeningRef.current = true;
     setIsListening(true);
-    listeningStopRef.current = startListening({
+    const begin = () => { listeningStopRef.current = startListening({
       onInterim: (transcript) => {
         setInterimTranscript(transcript);
         setCommand([voiceTranscriptRef.current, transcript].filter(Boolean).join(" ").trim());
@@ -595,6 +512,7 @@ export default function Home() {
           void sendCommand(transcript);
         } else {
           setOrbState("idle");
+          resumeWakeListening();
         }
       },
       onError: (error) => {
@@ -606,12 +524,25 @@ export default function Home() {
           { role: "assistant", text: `Microphone unavailable: ${error}` },
         ]);
       },
-    });
+    }); };
+    window.setTimeout(begin, 400);
   };
 
   const muteSpeaking = () => {
     stopSpeaking();
     setOrbState("idle");
+  };
+
+  const openMicrophoneSettings = async () => {
+    try {
+      await invoke<string>("open_microphone_settings");
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      setMessages((current) => [
+        ...current,
+        { role: "assistant", text: `Could not open microphone settings: ${detail}` },
+      ]);
+    }
   };
 
   const confirmAppInstall = async () => {
@@ -838,6 +769,13 @@ export default function Home() {
                 Stop Speaking
               </button>
             )}
+            <button
+              type="button"
+              onClick={openMicrophoneSettings}
+              className="rounded-full border border-white/10 px-3 py-1.5 text-xs text-zinc-400"
+            >
+              Microphone settings
+            </button>
             <button
               type="button"
               onClick={() => setVoiceEnabled((enabled) => !enabled)}

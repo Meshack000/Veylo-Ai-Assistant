@@ -1,5 +1,20 @@
 mod desktop_briefing;
-mod voice_live;
+
+#[tauri::command]
+fn open_microphone_settings() -> Result<String, String> {
+  #[cfg(windows)]
+  {
+    std::process::Command::new("explorer.exe")
+      .arg("ms-settings:privacy-microphone")
+      .spawn()
+      .map_err(|error| format!("Could not open microphone settings: {error}"))?;
+    Ok("Opened Windows microphone privacy settings".to_string())
+  }
+  #[cfg(not(windows))]
+  {
+    Err("Microphone settings are supported only on Windows".to_string())
+  }
+}
 
 fn load_project_env() {
   for path in [".env.local", "frontend/.env.local", "../.env.local"] {
@@ -17,12 +32,6 @@ fn load_gemini_key() -> Result<String, String> {
     }
   }
   Err("GEMINI_API_KEY is not set".to_string())
-}
-
-#[tauri::command]
-fn start_native_voice(app: tauri::AppHandle) -> Result<String, String> {
-  let api_key = load_gemini_key()?;
-  voice_live::start(app, api_key)
 }
 
 fn gemini_model() -> String {
@@ -428,6 +437,28 @@ fn create_desktop_folder(name: String) -> Result<String, String> {
   create_desktop_folder_nested(name, None)
 }
 
+/// Matches the full name, or the name without its extension. Never guesses.
+fn exact_child(directory: &std::path::Path, requested: &str) -> Result<std::path::PathBuf, String> {
+  let requested = requested.to_lowercase();
+  let entries: Vec<std::path::PathBuf> = std::fs::read_dir(directory)
+    .map_err(|error| format!("Could not read the Desktop: {error}"))?
+    .flatten()
+    .map(|entry| entry.path())
+    .collect();
+  let matches = |value: Option<&std::ffi::OsStr>| {
+    value.is_some_and(|value| value.to_string_lossy().to_lowercase() == requested)
+  };
+  if let Some(path) = entries.iter().find(|path| matches(path.file_name())) {
+    return Ok(path.clone());
+  }
+  let mut stems = entries.iter().filter(|path| matches(path.file_stem()));
+  match (stems.next(), stems.next()) {
+    (Some(path), None) => Ok(path.clone()),
+    (Some(_), Some(_)) => Err(format!("More than one item is called '{requested}'. Include the extension.")),
+    _ => Err(format!("Desktop entry '{requested}' was not found")),
+  }
+}
+
 #[tauri::command]
 fn delete_desktop_entry(name: String, parent: Option<String>, confirmed: bool) -> Result<String, String> {
   let name = name.trim();
@@ -457,23 +488,14 @@ fn delete_desktop_entry(name: String, parent: Option<String>, confirmed: bool) -
     folder = closest_child(&folder, parent)
       .ok_or_else(|| format!("Desktop parent '{parent}' was not found"))?;
   }
-  let target = closest_child(&folder, name)
-    .ok_or_else(|| format!("Desktop entry '{name}' was not found"))?;
+  let target = exact_child(&folder, name)?;
   if !target.starts_with(&folder) {
     return Err("Resolved entry escaped the requested Desktop folder".to_string());
   }
   if !confirmed {
     return Err(format!("CONFIRMATION_REQUIRED:Delete {}", target.display()));
   }
-  let target_metadata = std::fs::symlink_metadata(&target)
-    .map_err(|error| format!("Could not inspect Desktop entry: {error}"))?;
-  if target_metadata.is_dir() {
-    std::fs::remove_dir_all(&target)
-      .map_err(|error| format!("Could not delete folder: {error}"))?;
-  } else {
-    std::fs::remove_file(&target)
-      .map_err(|error| format!("Could not delete file: {error}"))?;
-  }
+  trash::delete(&target).map_err(|error| format!("Could not move to Recycle Bin: {error}"))?;
   Ok(target.to_string_lossy().to_string())
 }
 
@@ -1222,7 +1244,7 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       ask_veylo,
-      start_native_voice,
+      open_microphone_settings,
       lookup_app,
       install_app,
       get_pc_summary,
