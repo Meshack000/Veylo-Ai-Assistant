@@ -1,4 +1,5 @@
 mod desktop_briefing;
+mod voice_live;
 
 fn load_project_env() {
   for path in [".env.local", "frontend/.env.local", "../.env.local"] {
@@ -16,6 +17,12 @@ fn load_gemini_key() -> Result<String, String> {
     }
   }
   Err("GEMINI_API_KEY is not set".to_string())
+}
+
+#[tauri::command]
+fn start_native_voice(app: tauri::AppHandle) -> Result<String, String> {
+  let api_key = load_gemini_key()?;
+  voice_live::start(app, api_key)
 }
 
 fn gemini_model() -> String {
@@ -1215,6 +1222,7 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       ask_veylo,
+      start_native_voice,
       lookup_app,
       install_app,
       get_pc_summary,
