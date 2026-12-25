@@ -39,13 +39,274 @@ fn home_directory() -> Result<std::path::PathBuf, String> {
   Err("Could not determine the user's home directory".to_string())
 }
 
+fn levenshtein(left: &str, right: &str) -> usize {
+  let left: Vec<char> = left.chars().collect();
+  let right: Vec<char> = right.chars().collect();
+  let mut previous: Vec<usize> = (0..=right.len()).collect();
+  for (i, left_char) in left.iter().enumerate() {
+    let mut current = vec![i + 1];
+    for (j, right_char) in right.iter().enumerate() {
+      current.push(if left_char == right_char {
+        previous[j]
+      } else {
+        1 + current[j].min(previous[j]).min(previous[j + 1])
+      });
+    }
+    previous = current;
+  }
+  previous[right.len()]
+}
+
+fn normalized_name(name: &str) -> String {
+  name.to_lowercase()
+    .chars()
+    .filter(|ch| ch.is_alphanumeric())
+    .collect()
+}
+
+fn closest_child(directory: &std::path::Path, requested: &str) -> Option<std::path::PathBuf> {
+  let requested = normalized_name(requested);
+  let mut best: Option<(usize, std::path::PathBuf)> = None;
+  let entries = std::fs::read_dir(directory).ok()?;
+  for entry in entries.flatten() {
+    let name = entry.file_name().to_string_lossy().to_string();
+    let candidate = normalized_name(&name);
+    let distance = levenshtein(&candidate, &requested);
+    let allowed = distance <= 2 || (!requested.is_empty() && candidate.starts_with(&requested))
+      || (!candidate.is_empty() && requested.starts_with(&candidate));
+    if allowed && best.as_ref().is_none_or(|(best_distance, _)| distance < *best_distance) {
+      best = Some((distance, entry.path()));
+    }
+  }
+  best.map(|(_, path)| path)
+}
+
+#[cfg(windows)]
+fn search_score(name: &str, query: &str) -> Option<i32> {
+  let name = name.to_lowercase();
+  let query = query.to_lowercase();
+  let name = name.trim_end_matches(".lnk").trim_end_matches(".url");
+  if name == query {
+    Some(100)
+  } else if name.starts_with(&query) {
+    Some(80)
+  } else if name.contains(&query) {
+    Some(60)
+  } else {
+    let candidate_normalized = normalized_name(&name);
+    let query_normalized = normalized_name(&query);
+    let distance = levenshtein(&candidate_normalized, &query_normalized);
+    let threshold = (query_normalized.len() / 4).max(1);
+    if distance <= threshold {
+      return Some(50 - distance as i32);
+    }
+    let mut matched = 0;
+    for word in query.split_whitespace().filter(|word| word.len() >= 2) {
+      if name.contains(word) {
+        matched += 1;
+      }
+    }
+    (matched > 0).then(|| matched * 10)
+  }
+}
+
+#[cfg(windows)]
+fn find_and_open_profile_entry(query: String) -> Result<serde_json::Value, String> {
+  use std::os::windows::fs::MetadataExt;
+
+  let query = query.trim();
+  if query.is_empty() || query.contains(['/', '\\']) || query.contains("..") {
+    return Err("Search query must be a name, not a path".to_string());
+  }
+
+  let profile = home_directory()?;
+  let mut pending = vec![profile.clone()];
+  let mut matches: Vec<(i32, std::path::PathBuf)> = Vec::new();
+  let mut directories = 0usize;
+
+  while let Some(directory) = pending.pop() {
+    if directories >= 5000 {
+      break;
+    }
+    directories += 1;
+    let entries = match std::fs::read_dir(&directory) {
+      Ok(entries) => entries,
+      Err(_) => continue,
+    };
+    for entry in entries.flatten() {
+      let path = entry.path();
+      let symlink = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+          if metadata.file_attributes() & 0x400 != 0 {
+            continue;
+          }
+          metadata
+        }
+        Err(_) => continue,
+      };
+      let name = entry.file_name().to_string_lossy().to_string();
+      if let Some(score) = search_score(&name, query) {
+        matches.push((score, path.clone()));
+        if matches.len() >= 200 {
+          matches.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+          matches.truncate(200);
+        }
+      }
+      if symlink.is_dir() {
+        pending.push(path);
+      }
+    }
+  }
+
+  matches.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+  let target = matches
+    .first()
+    .map(|(_, path)| path.clone())
+    .ok_or_else(|| format!("No Desktop or user-profile entry matched '{query}'"))?;
+
+  if !target.starts_with(&profile) {
+    return Err("Matched path escaped the user profile".to_string());
+  }
+
+  let extension = target.extension().and_then(|value| value.to_str()).unwrap_or("").to_lowercase();
+  if extension == "exe" {
+    std::process::Command::new(&target)
+      .spawn()
+      .map_err(|error| format!("Could not launch matched executable: {error}"))?;
+  } else {
+    let explorer = system_root_path("explorer.exe")?;
+    std::process::Command::new(explorer)
+      .arg(&target)
+      .spawn()
+      .map_err(|error| format!("Could not open matched entry: {error}"))?;
+  }
+
+  Ok(serde_json::json!({
+    "query": query,
+    "matched": target,
+    "candidate_count": matches.len()
+  }))
+}
+
+#[cfg(not(windows))]
+fn find_and_open_profile_entry(query: String) -> Result<serde_json::Value, String> {
+  let _ = query;
+  Err("Profile entry opening is currently supported only on Windows".to_string())
+}
+
+#[tauri::command]
+fn find_and_open_profile(query: String) -> Result<serde_json::Value, String> {
+  find_and_open_profile_entry(query)
+}
+
+#[cfg(windows)]
+fn fixed_drive_roots() -> Vec<std::path::PathBuf> {
+  ('A'..='Z')
+    .filter_map(|letter| {
+      let root = std::path::PathBuf::from(format!("{letter}:\\"));
+      root.is_dir().then_some(root)
+    })
+    .collect()
+}
+
+#[cfg(windows)]
+fn find_and_open_pc_entry(query: String) -> Result<serde_json::Value, String> {
+  use std::os::windows::fs::MetadataExt;
+
+  let query = query.trim();
+  if query.is_empty() || query.contains(['/', '\\']) || query.contains("..") {
+    return Err("Search query must be a name, not a path".to_string());
+  }
+
+  let roots = fixed_drive_roots();
+  if roots.is_empty() {
+    return Err("No accessible Windows drives were found".to_string());
+  }
+
+  let mut pending: Vec<(std::path::PathBuf, usize)> =
+    roots.iter().cloned().map(|root| (root, 0)).collect();
+  let mut matches: Vec<(i32, std::path::PathBuf)> = Vec::new();
+  let mut directories = 0usize;
+
+  while let Some((directory, depth)) = pending.pop() {
+    if directories >= 50_000 || depth > 24 {
+      continue;
+    }
+    directories += 1;
+    let entries = match std::fs::read_dir(&directory) {
+      Ok(entries) => entries,
+      Err(_) => continue,
+    };
+    for entry in entries.flatten() {
+      let path = entry.path();
+      let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+          if metadata.file_attributes() & 0x400 != 0 {
+            continue;
+          }
+          metadata
+        }
+        Err(_) => continue,
+      };
+      let name = entry.file_name().to_string_lossy().to_string();
+      if let Some(score) = search_score(&name, query) {
+        matches.push((score, path.clone()));
+        if matches.len() >= 500 {
+          matches.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+          matches.truncate(500);
+        }
+      }
+      if metadata.is_dir() && depth < 24 {
+        pending.push((path, depth + 1));
+      }
+    }
+  }
+
+  matches.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+  let target = matches
+    .first()
+    .map(|(_, path)| path.clone())
+    .ok_or_else(|| format!("No accessible PC entry matched '{query}'"))?;
+  let extension = target.extension().and_then(|value| value.to_str()).unwrap_or("").to_lowercase();
+  if extension == "exe" {
+    std::process::Command::new(&target)
+      .spawn()
+      .map_err(|error| format!("Could not launch matched executable: {error}"))?;
+  } else {
+    let explorer = system_root_path("explorer.exe")?;
+    std::process::Command::new(explorer)
+      .arg(&target)
+      .spawn()
+      .map_err(|error| format!("Could not open matched entry: {error}"))?;
+  }
+
+  Ok(serde_json::json!({
+    "query": query,
+    "matched": target,
+    "candidate_count": matches.len(),
+    "directories_searched": directories,
+    "drives_searched": roots
+  }))
+}
+
+#[cfg(not(windows))]
+fn find_and_open_pc_entry(query: String) -> Result<serde_json::Value, String> {
+  let _ = query;
+  Err("Whole-PC entry opening is currently supported only on Windows".to_string())
+}
+
+#[tauri::command]
+fn find_and_open_pc(query: String) -> Result<serde_json::Value, String> {
+  find_and_open_pc_entry(query)
+}
+
 #[tauri::command]
 fn get_pc_time() -> Result<String, String> {
   Ok(chrono::Local::now().format("%A, %B %-d, %Y at %-I:%M:%S %p").to_string())
 }
 
 #[tauri::command]
-fn create_desktop_folder(name: String) -> Result<String, String> {
+fn create_desktop_folder(name: String, parent: Option<String>) -> Result<String, String> {
   let name = name.trim();
   if name.is_empty()
     || matches!(name, "." | "..")
@@ -60,7 +321,27 @@ fn create_desktop_folder(name: String) -> Result<String, String> {
     .map(std::path::PathBuf::from)
     .map(|home| home.join("Desktop"))
     .ok_or_else(|| "Could not resolve Desktop directory".to_string())?;
-  let path = desktop.join(name);
+  let mut path = desktop;
+  if let Some(parent) = parent {
+    let parent = parent.trim();
+    if parent.is_empty()
+      || matches!(parent, "." | "..")
+      || parent.contains(['/', '\\'])
+      || parent.len() >= 2 && parent.as_bytes()[1] == b':'
+    {
+      return Err("Invalid parent folder name".to_string());
+    }
+    path = closest_child(&path, parent).unwrap_or_else(|| path.join(parent));
+  }
+  if let Some(existing) = closest_child(&path, name) {
+    if existing.is_dir() {
+      path = existing;
+    } else {
+      path = path.join(name);
+    }
+  } else {
+    path = path.join(name);
+  }
   std::fs::create_dir_all(&path)
     .map_err(|error| format!("Could not create desktop folder: {error}"))?;
   Ok(path.to_string_lossy().to_string())
@@ -364,8 +645,20 @@ fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json
   match tool {
     "get_pc_time" => Ok(serde_json::json!(get_pc_time()?)),
     "create_desktop_folder" => {
-      let name = args.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
-      Ok(serde_json::json!(create_desktop_folder(name.to_string())?))
+      let raw_name = args.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+      let parent_arg = args.get("parent").and_then(serde_json::Value::as_str);
+      let (parent, name) = if let Some(parent) = parent_arg.filter(|value| !value.trim().is_empty()) {
+        (Some(parent.trim().to_string()), raw_name.trim().to_string())
+      } else if raw_name.contains(['/', '\\']) {
+        let normalized = raw_name.replace('\\', "/");
+        let mut components = normalized.split('/').filter(|component| !component.is_empty());
+        let parent = components.next().map(str::to_string);
+        let name = components.next_back().unwrap_or("").to_string();
+        (parent, name)
+      } else {
+        (None, raw_name.trim().to_string())
+      };
+      Ok(serde_json::json!(create_desktop_folder(name, parent)?))
     }
     "get_pc_summary" => get_pc_summary(),
     "list_folder_names" => {
@@ -375,6 +668,18 @@ fn execute_local_tool(tool: &str, args: &serde_json::Value) -> Result<serde_json
     "open_allowlisted_app" => {
       let app = args.get("app").and_then(serde_json::Value::as_str).unwrap_or("");
       Ok(serde_json::json!(open_allowlisted_app(app.to_string())?))
+    }
+    "open_app" => {
+      let app = args.get("app").and_then(serde_json::Value::as_str).unwrap_or("");
+      Ok(serde_json::json!(open_app(app.to_string())?))
+    }
+    "find_and_open_profile" => {
+      let query = args.get("query").and_then(serde_json::Value::as_str).unwrap_or("");
+      find_and_open_profile(query.to_string())
+    }
+    "find_and_open_pc" => {
+      let query = args.get("query").and_then(serde_json::Value::as_str).unwrap_or("");
+      find_and_open_pc(query.to_string())
     }
     _ => Err(format!("Tool '{tool}' is not allowed")),
   }
@@ -388,7 +693,7 @@ async fn ask_veylo(prompt: String) -> Result<serde_json::Value, String> {
   }
 
   let tool_prompt = format!(
-    "You control Veylo and may use exactly these local tools: get_pc_time(args {{}}), create_desktop_folder(args {{name}}), get_pc_summary(args {{}}), list_folder_names(args {{folder}}), open_allowlisted_app(args {{app}}). If a tool is needed, respond ONLY with JSON {{\"tool\":\"tool_name\",\"args\":{{...}}}}. Otherwise respond ONLY with JSON {{\"reply\":\"...\"}}. Never claim an action occurred unless a tool was executed. User request: {prompt}"
+    "You control Veylo and may use exactly these local tools: get_pc_time(args {{}}), create_desktop_folder(args {{name, parent?}}), get_pc_summary(args {{}}), list_folder_names(args {{folder}}), open_allowlisted_app(args {{app}}), open_app(args {{app}}), find_and_open_profile(args {{query}}), find_and_open_pc(args {{query}}). For create_desktop_folder, use args {{\"name\":\"mpiani\",\"parent\":\"oal\"}} when creating mpiani inside Desktop/oal. Use a one-component parent name only; never pass a path or drive prefix. The user may have typos or wrong letter case. Infer likely intent, normalize case, and choose the closest reasonable existing name; do not repeat an ambiguity as a failure unless genuinely indistinguishable. Use find_and_open_pc for requests to find/open anything across the whole accessible PC, including hidden filesystem entries; use find_and_open_profile for Desktop or user-profile-only requests. Use open_app for registered apps or Start Menu names. If a tool is needed, respond ONLY with JSON {{\"tool\":\"tool_name\",\"args\":{{...}}}}. Otherwise respond ONLY with JSON {{\"reply\":\"...\"}}. Never claim an action occurred unless a tool was executed. User request: {prompt}"
   );
   let first = gemini_request(&tool_prompt).await?;
   let parsed = parse_json_object(&first)
@@ -434,7 +739,9 @@ pub fn run() {
       open_allowlisted_app,
       open_app,
       get_pc_time,
-      create_desktop_folder
+      create_desktop_folder,
+      find_and_open_profile,
+      find_and_open_pc
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
